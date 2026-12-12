@@ -198,6 +198,11 @@
       "machine_firmware": {
         "name": "Machine firmware"
       }
+    },
+    "water_heater": {
+      "coffee_boiler": {
+        "name": "Coffee boiler"
+      }
     }
   },
   "exceptions": {
@@ -230,6 +235,9 @@
     },
     "select_option_error": {
       "message": "Error while setting select option {option} for {key}"
+    },
+    "set_temperature_error": {
+      "message": "Error while setting the coffee target temperature to {temperature}"
     },
     "switch_off_error": {
       "message": "Error while turning off switch {key}"
