@@ -150,14 +150,23 @@ async def test_set_temperature(
     )
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(RequestNotSuccessful(""), id="exception"),
+        # the library returns False when neither Bluetooth nor the cloud succeeded
+        pytest.param(False, id="unsuccessful"),
+    ],
+)
 async def test_set_temperature_error(
     hass: HomeAssistant,
     mock_lamarzocco: MagicMock,
     mock_config_entry_bluetooth: MockConfigEntry,
+    result: Exception | bool,
 ) -> None:
     """Test an error while setting the coffee target temperature."""
     await async_init_integration(hass, mock_config_entry_bluetooth)
-    mock_lamarzocco.set_coffee_target_temperature.side_effect = RequestNotSuccessful("")
+    mock_lamarzocco.set_coffee_target_temperature.side_effect = [result]
 
     with pytest.raises(
         HomeAssistantError,

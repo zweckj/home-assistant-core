@@ -133,14 +133,17 @@ class LaMarzoccoCoffeeBoilerWaterHeaterEntity(LaMarzoccoEntity, WaterHeaterEntit
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set the coffee target temperature."""
         temperature = kwargs[WaterHeaterServiceArgument.TEMPERATURE]
+        error = HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="set_temperature_error",
+            translation_placeholders={"temperature": str(temperature)},
+        )
         try:
-            await self.coordinator.device.set_coffee_target_temperature(
+            success = await self.coordinator.device.set_coffee_target_temperature(
                 temperature=temperature
             )
         except (LaMarzoccoError, TimeoutError) as exc:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="set_temperature_error",
-                translation_placeholders={"temperature": str(temperature)},
-            ) from exc
+            raise error from exc
+        if not success:
+            raise error
         self.async_write_ha_state()
