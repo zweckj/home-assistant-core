@@ -32,7 +32,7 @@ def _patch_success() -> Generator[None]:
             return_value="myhouse",
         ),
         patch("homeassistant.components.nexia.config_flow.NexiaHome.login"),
-        patch("homeassistant.components.nexia.async_setup_entry", return_value=True),
+        patch("homeassistant.components.nexia.async_setup_entry", return_value=None),
     ):
         yield
 
@@ -58,7 +58,7 @@ async def test_form(hass: HomeAssistant, brand) -> None:
         ),
         patch(
             "homeassistant.components.nexia.async_setup_entry",
-            return_value=True,
+            return_value=None,
         ) as mock_setup_entry,
     ):
         result2 = await hass.config_entries.flow.async_configure(
@@ -258,7 +258,7 @@ def _patch_login(house_id: int = 123, side_effect: Exception | None = None):
 async def test_reauth(hass: HomeAssistant) -> None:
     """Test reauth updates the password."""
     entry = MockConfigEntry(
-        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", minor_version=2
+        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", version=2
     )
     entry.add_to_hass(hass)
 
@@ -272,7 +272,7 @@ async def test_reauth(hass: HomeAssistant) -> None:
             "homeassistant.components.nexia.config_flow.NexiaHome.get_name",
             return_value="myhouse",
         ),
-        patch("homeassistant.components.nexia.async_setup_entry", return_value=True),
+        patch("homeassistant.components.nexia.async_setup_entry", return_value=None),
     ):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_PASSWORD: "new_password"}
@@ -306,7 +306,7 @@ async def test_reauth_errors(
 ) -> None:
     """Test reauth handles errors and can recover."""
     entry = MockConfigEntry(
-        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", minor_version=2
+        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", version=2
     )
     entry.add_to_hass(hass)
 
@@ -333,7 +333,7 @@ async def test_reauth_errors(
             "homeassistant.components.nexia.config_flow.NexiaHome.get_name",
             return_value="myhouse",
         ),
-        patch("homeassistant.components.nexia.async_setup_entry", return_value=True),
+        patch("homeassistant.components.nexia.async_setup_entry", return_value=None),
     ):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {CONF_PASSWORD: "new_password"}
@@ -348,7 +348,7 @@ async def test_reauth_errors(
 async def test_reauth_wrong_account(hass: HomeAssistant) -> None:
     """Test reauth aborts when the login belongs to another home."""
     entry = MockConfigEntry(
-        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", minor_version=2
+        domain=DOMAIN, data=REAUTH_ENTRY_DATA, unique_id="123", version=2
     )
     entry.add_to_hass(hass)
 
