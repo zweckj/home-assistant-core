@@ -24,6 +24,7 @@ from homeassistant.auth.models import (
 from homeassistant.auth.providers import homeassistant as prov_ha
 from homeassistant.components import auth
 from homeassistant.components.auth import DOMAIN
+from homeassistant.components.http.const import MAX_UNAUTHENTICATED_BODY_SIZE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
@@ -114,8 +115,9 @@ async def test_login_new_user_and_trying_refresh_token(
     )
 
     assert resp.status == HTTPStatus.OK
+    refresh_token = tokens["refresh_token"]
     tokens = await resp.json()
-    assert "refresh_token" not in tokens
+    assert tokens["refresh_token"] == refresh_token
     assert hass.auth.async_validate_access_token(tokens["access_token"]) is not None
 
     # Test using access token to hit API.
@@ -1418,3 +1420,32 @@ async def test_ws_step_up_refuses_long_lived_access_token(
     await ws_client.send_json({"id": 6, "type": "auth/step_up/status"})
     result = await ws_client.receive_json()
     assert result["result"] == {"expires_at": None, "handlers": []}
+
+
+@pytest.mark.parametrize(
+    ("url", "content_type"),
+    [
+        pytest.param("/auth/login_flow", "application/json", id="login_flow"),
+        pytest.param(
+            "/auth/login_flow/mock-flow-id", "application/json", id="login_flow_step"
+        ),
+        pytest.param("/auth/token", "application/x-www-form-urlencoded", id="token"),
+        pytest.param("/auth/revoke", "application/x-www-form-urlencoded", id="revoke"),
+    ],
+)
+async def test_unauthenticated_body_too_large(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    url: str,
+    content_type: str,
+) -> None:
+    """Test unauthenticated auth endpoints reject large bodies before parsing."""
+    client = await async_setup_auth(hass, aiohttp_client)
+
+    resp = await client.post(
+        url,
+        data=b"a" * (MAX_UNAUTHENTICATED_BODY_SIZE + 1),
+        headers={"Content-Type": content_type},
+    )
+
+    assert resp.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
