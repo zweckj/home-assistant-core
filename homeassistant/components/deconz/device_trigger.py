@@ -21,10 +21,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.trigger import TriggerActionType, TriggerInfo
 from homeassistant.helpers.typing import ConfigType
 
-from . import DOMAIN, DeconzConfigEntry
+from . import DeconzConfigEntry
+from .const import CONF_GESTURE, DOMAIN
 from .deconz_event import (
     CONF_DECONZ_EVENT,
-    CONF_GESTURE,
     DeconzAlarmEvent,
     DeconzEvent,
     DeconzPresenceEvent,
@@ -721,7 +721,7 @@ async def async_validate_trigger_config(
             f"{device} ({config[CONF_DEVICE_ID]})"
         )
 
-    return config
+    return config  # type: ignore[no-any-return]
 
 
 async def async_attach_trigger(
