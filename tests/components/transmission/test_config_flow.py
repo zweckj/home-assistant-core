@@ -215,7 +215,7 @@ async def test_reauth_success(
 
     with patch(
         "homeassistant.components.transmission.async_setup_entry",
-        return_value=True,
+        return_value=None,
     ) as mock_setup_entry:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"],
@@ -293,6 +293,7 @@ async def test_reauth_flow_errors(
     entry = MockConfigEntry(
         domain=transmission.DOMAIN,
         data=MOCK_CONFIG_DATA,
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
