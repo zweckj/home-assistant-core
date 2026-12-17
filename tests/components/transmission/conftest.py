@@ -19,7 +19,7 @@ def mock_setup_entry() -> Generator[AsyncMock]:
     """Override async_setup_entry."""
     with patch(
         "homeassistant.components.transmission.async_setup_entry",
-        return_value=True,
+        return_value=None,
     ) as mock_setup_entry:
         yield mock_setup_entry
 
@@ -32,6 +32,7 @@ def mock_config_entry() -> MockConfigEntry:
         title="Transmission",
         data=MOCK_CONFIG_DATA,
         entry_id="01J0BC4QM2YBRP6H5G933AETT7",
+        minor_version=2,
     )
 
 
