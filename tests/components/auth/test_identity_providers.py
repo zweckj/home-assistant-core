@@ -296,6 +296,7 @@ async def test_removal_creates_issue_for_users_left_without_login(
     _mock_platform(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    await hass.auth.async_create_user("Owner")
     user = await hass.auth.async_create_user("Alice")
     refresh_token = await hass.auth.async_create_refresh_token(user, CLIENT_ID)
     access_token = hass.auth.async_create_access_token(refresh_token)

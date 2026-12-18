@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 import logging
 import secrets
 from typing import Any, override
@@ -19,7 +19,7 @@ from homeassistant.helpers.network import (
 )
 from homeassistant.helpers.oauth2 import generate_code_verifier
 
-from ... import InvalidAuthError
+from ... import InvalidAuthError, LastLoginMethodError
 from ...const import LOGIN_CALLBACK_PATH
 from ...models import (
     AuthFlowContext,
@@ -274,7 +274,10 @@ class OidcAuthProvider(AuthProvider):
             await self.async_end_identity_provider_sessions(idp_id)
             for owned in credentials_by_user.values():
                 for credential in owned:
-                    await self.hass.auth.async_remove_credentials(credential)
+                    # The owner keeps their last login, though it can't sign in
+                    # without its identity provider.
+                    with suppress(LastLoginMethodError):
+                        await self.hass.auth.async_remove_credentials(credential)
 
         data.async_remove_record(idp_id)
         self._children.pop(idp_id, None)
@@ -363,7 +366,7 @@ class OidcIdentityProvider(AuthProvider):
 
     @callback
     @override
-    def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
+    def async_is_fallback_login(self, credentials: Credentials) -> bool:
         """Return if these credentials are usable as a fallback login."""
         return (
             self._client is not None

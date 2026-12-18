@@ -1660,7 +1660,7 @@ async def test_dormant_children_after_restart_validate_existing_tokens(
     assert isinstance(child, oidc_auth.OidcIdentityProvider)
     child.async_validate_refresh_token(link_token)
     assert not child.async_can_start_login({})
-    assert not child.async_can_login_with_credentials(link_credentials)
+    assert not child.async_is_fallback_login(link_credentials)
     with pytest.raises(OidcError):
         child.async_client()
 
@@ -1707,6 +1707,7 @@ async def test_remove_identity_provider_suspends_and_reports_locked_users(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test removing an IdP suspends flows, removes credentials and reports users."""
+    await manager.async_create_user("Owner")
     locked = await manager.async_create_user("Locked")
     kept = await manager.async_create_user("Kept")
     locked_credentials = provider.child.async_create_credentials(
@@ -1742,6 +1743,24 @@ async def test_remove_identity_provider_suspends_and_reports_locked_users(
     assert removed == [locked]
     assert locked_credentials not in locked.credentials
     assert kept_credentials not in kept.credentials
+
+
+async def test_remove_identity_provider_keeps_the_last_login_of_the_owner(
+    manager: auth.AuthManager, provider: OidcProvider
+) -> None:
+    """Test the owner's only login stays, as the auth core refuses to remove it."""
+    owner = await manager.async_create_user("Owner")
+    assert owner.is_owner
+    credentials = provider.child.async_create_credentials(
+        {"issuer": ISSUER, "subject": "owner"}
+    )
+    await manager.async_link_user(owner, credentials)
+
+    removed = await provider.root.async_remove_identity_provider(IDP_ID)
+
+    assert removed == [owner]
+    assert credentials in owner.credentials
+    assert IDP_ID not in provider.root.identity_provider_ids
 
 
 def test_config_schema_rejects_root_provider_id() -> None:

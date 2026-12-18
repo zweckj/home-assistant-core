@@ -38,6 +38,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_url
 from homeassistant.util.network import is_ip_address
 
+from .. import LastLoginMethodError
 from ..auth_store import AuthStore
 from ..models import AuthFlowContext, AuthFlowResult, Credentials, User, UserMeta
 from . import (
@@ -162,10 +163,6 @@ class CredentialAlreadyRegisteredError(HomeAssistantError):
     """Raised when a credential ID is already registered."""
 
 
-class LastLoginMethodError(HomeAssistantError):
-    """Raised when deleting a credential would lock the user out."""
-
-
 @AUTH_PROVIDERS.register(WEBAUTHN_PROVIDER_TYPE)
 class WebAuthnProvider(AuthProvider):
     """WebAuthn authentication provider for Home Assistant.
@@ -222,7 +219,7 @@ class WebAuthnProvider(AuthProvider):
 
     @callback
     @override
-    def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
+    def async_is_fallback_login(self, credentials: Credentials) -> bool:
         """Return if the passkey is one this instance can still sign in with."""
         return credentials.data["rp_id"] in _async_served_relying_party_ids(self.hass)
 
@@ -454,7 +451,7 @@ class WebAuthnProvider(AuthProvider):
 
         # A passkey for a relying party this instance no longer serves can't sign
         # in, so it doesn't protect the account and can always go.
-        if self.async_can_login_with_credentials(
+        if self.async_is_fallback_login(
             credentials
         ) and not self.hass.auth.async_has_other_login_method(user, credentials):
             raise LastLoginMethodError(
