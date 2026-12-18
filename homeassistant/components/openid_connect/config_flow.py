@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import probatio
 
 from homeassistant.components.auth import (
+    AccountPolicy,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
@@ -15,16 +16,70 @@ from homeassistant.components.auth import (
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
-from .const import CONF_ALLOW_INSECURE_TRANSPORT, CONF_ISSUER, DOMAIN
+from .const import (
+    CONF_ACCOUNT_NAME_CLAIM,
+    CONF_ACCOUNTS,
+    CONF_ADMIN_GROUP,
+    CONF_ALLOW_INSECURE_TRANSPORT,
+    CONF_DISPLAY_NAME_CLAIM,
+    CONF_ISSUER,
+    CONF_REVALIDATE_INTERVAL,
+    CONF_SCOPES,
+    CONF_USERNAME_CLAIM,
+    DEFAULT_ACCOUNT_NAME_CLAIM,
+    DEFAULT_ACCOUNTS,
+    DEFAULT_DISPLAY_NAME_CLAIM,
+    DEFAULT_REVALIDATE_INTERVAL,
+    DEFAULT_SCOPES,
+    DEFAULT_USERNAME_CLAIM,
+    DOMAIN,
+)
 from .identity_provider import get_identity_provider
 
 _CLIENT_SECRET_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.PASSWORD)
+)
+
+OPTIONS_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_ACCOUNTS, default=DEFAULT_ACCOUNTS): SelectSelector(
+            SelectSelectorConfig(
+                options=[policy.value for policy in AccountPolicy],
+                mode=SelectSelectorMode.DROPDOWN,
+                translation_key="accounts",
+            )
+        ),
+        probatio.Required(CONF_SCOPES, default=DEFAULT_SCOPES): str,
+        probatio.Required(
+            CONF_ACCOUNT_NAME_CLAIM, default=DEFAULT_ACCOUNT_NAME_CLAIM
+        ): str,
+        probatio.Required(CONF_USERNAME_CLAIM, default=DEFAULT_USERNAME_CLAIM): str,
+        probatio.Required(
+            CONF_DISPLAY_NAME_CLAIM, default=DEFAULT_DISPLAY_NAME_CLAIM
+        ): str,
+        probatio.Optional(CONF_ADMIN_GROUP): str,
+        probatio.Required(
+            CONF_REVALIDATE_INTERVAL, default=DEFAULT_REVALIDATE_INTERVAL
+        ): NumberSelector(
+            NumberSelectorConfig(
+                min=5,
+                max=43200,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="min",
+            )
+        ),
+    }
 )
 
 
@@ -44,7 +99,7 @@ def _host_title(issuer: str) -> str:
     return hostname or issuer
 
 
-def _data_schema(*, issuer: bool) -> probatio.Schema:
+def _data_schema(*, issuer: bool, advanced: bool) -> probatio.Schema:
     """Return the user or reconfigure step form."""
     schema: dict[Any, Any] = {}
     if issuer:
@@ -53,26 +108,30 @@ def _data_schema(*, issuer: bool) -> probatio.Schema:
         )
     schema[probatio.Required(CONF_CLIENT_ID)] = str
     schema[probatio.Optional(CONF_CLIENT_SECRET)] = _CLIENT_SECRET_SELECTOR
+    if advanced:
+        schema[probatio.Optional(CONF_ALLOW_INSECURE_TRANSPORT, default=False)] = bool
     return probatio.Schema(schema)
 
 
 class OpenIDConnectConfigFlow(IdentityProviderConfigFlow, domain=DOMAIN):
     """Handle a config flow for OpenID Connect."""
 
+    OPTIONS_SCHEMA = OPTIONS_SCHEMA
     RECONFIGURE_PLACEHOLDERS = (CONF_ISSUER,)
+    TRANSLATED_ERRORS = frozenset({"invalid_scopes"})
     identity_provider = staticmethod(get_identity_provider)
 
     @callback
     @override
     def user_schema(self) -> probatio.Schema:
         """Return the user step form."""
-        return _data_schema(issuer=True)
+        return _data_schema(issuer=True, advanced=self.show_advanced_options)
 
     @callback
     @override
     def reconfigure_schema(self) -> probatio.Schema:
         """Return the reconfigure step form."""
-        return _data_schema(issuer=False)
+        return _data_schema(issuer=False, advanced=self.show_advanced_options)
 
     @override
     async def async_resolve_setup(
@@ -80,8 +139,11 @@ class OpenIDConnectConfigFlow(IdentityProviderConfigFlow, domain=DOMAIN):
     ) -> IdentityProviderSetup:
         """Resolve the issuer through discovery."""
         issuer = user_input[CONF_ISSUER]
+        allow_insecure_transport = user_input.get(CONF_ALLOW_INSECURE_TRANSPORT, False)
         metadata = await async_discover_identity_provider(
-            self.hass, _discovery_url(issuer)
+            self.hass,
+            _discovery_url(issuer),
+            allow_insecure_transport=allow_insecure_transport,
         )
         if not _issuer_matches(issuer, metadata.issuer):
             raise IdentityProviderFlowError(
@@ -94,6 +156,6 @@ class OpenIDConnectConfigFlow(IdentityProviderConfigFlow, domain=DOMAIN):
                 CONF_ISSUER: metadata.issuer,
                 CONF_CLIENT_ID: user_input[CONF_CLIENT_ID],
                 CONF_CLIENT_SECRET: user_input.get(CONF_CLIENT_SECRET),
-                CONF_ALLOW_INSECURE_TRANSPORT: False,
+                CONF_ALLOW_INSECURE_TRANSPORT: allow_insecure_transport,
             },
         )

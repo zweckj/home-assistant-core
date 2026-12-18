@@ -9,14 +9,23 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from homeassistant.components.auth import IdentityProviderError, ProviderMetadata
 from homeassistant.components.openid_connect.const import (
+    CONF_ACCOUNTS,
+    CONF_ADMIN_GROUP,
     CONF_ALLOW_INSECURE_TRANSPORT,
+    CONF_DISPLAY_NAME_CLAIM,
     CONF_ISSUER,
+    CONF_REVALIDATE_INTERVAL,
+    CONF_SCOPES,
     DOMAIN,
 )
 from homeassistant.components.openid_connect.identity_provider import (
     get_identity_provider,
 )
-from homeassistant.config_entries import SOURCE_USER, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigFlowResult,
+)
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -34,6 +43,11 @@ USER_INPUT_TRAILING_SLASH = {
     CONF_CLIENT_SECRET: CLIENT_SECRET,
 }
 PUBLIC_CLIENT_INPUT = {CONF_ISSUER: ISSUER, CONF_CLIENT_ID: CLIENT_ID}
+ADVANCED_INPUT = {
+    CONF_ISSUER: "http://idp.example.com",
+    CONF_CLIENT_ID: CLIENT_ID,
+    CONF_ALLOW_INSECURE_TRANSPORT: True,
+}
 UPDATED_INPUT = {
     CONF_CLIENT_ID: "updated-client-id",
     CONF_CLIENT_SECRET: "updated-client-secret",
@@ -43,6 +57,20 @@ UPDATED_DATA = {
     CONF_CLIENT_ID: "updated-client-id",
     CONF_CLIENT_SECRET: "updated-client-secret",
     CONF_ALLOW_INSECURE_TRANSPORT: False,
+}
+OPTIONS_INPUT = {
+    CONF_ACCOUNTS: "link",
+    CONF_SCOPES: "openid profile email",
+    "account_name_claim": "email",
+    "username_claim": "preferred_username",
+    CONF_DISPLAY_NAME_CLAIM: "name",
+    CONF_REVALIDATE_INTERVAL: 1440,
+}
+PROVISION_OPTIONS = {
+    **OPTIONS_INPUT,
+    CONF_ACCOUNTS: "provision",
+    CONF_ADMIN_GROUP: "home-assistant-admins",
+    CONF_REVALIDATE_INTERVAL: 60,
 }
 
 
@@ -136,7 +164,9 @@ async def test_user_flow_success(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "idp.example.com"
     assert result["data"] == data
-    mock_discover.assert_awaited_once_with(hass, discovery_url)
+    mock_discover.assert_awaited_once_with(
+        hass, discovery_url, allow_insecure_transport=False
+    )
     mock_validate.assert_awaited_once_with(hass, get_identity_provider(data, {}))
 
 
@@ -155,6 +185,34 @@ async def test_user_flow_public_client(
         CONF_CLIENT_ID: CLIENT_ID,
         CONF_ALLOW_INSECURE_TRANSPORT: False,
     }
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == data
+    mock_validate.assert_awaited_once_with(hass, get_identity_provider(data, {}))
+
+
+@pytest.mark.usefixtures("oidc_auth", "mock_setup_entry")
+async def test_user_flow_advanced_insecure_transport(
+    hass: HomeAssistant, mock_discover: AsyncMock, mock_validate: AsyncMock
+) -> None:
+    """Test advanced mode exposes and stores insecure transport."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_USER, "show_advanced_options": True},
+    )
+
+    key = next(
+        key
+        for key in result["data_schema"].schema
+        if key == CONF_ALLOW_INSECURE_TRANSPORT
+    )
+    assert key == CONF_ALLOW_INSECURE_TRANSPORT
+
+    mock_discover.return_value = _metadata("http://idp.example.com")
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], ADVANCED_INPUT
+    )
+
+    data = ADVANCED_INPUT.copy()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"] == data
     mock_validate.assert_awaited_once_with(hass, get_identity_provider(data, {}))
@@ -403,3 +461,122 @@ async def test_reconfigure_error_recovers(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+
+
+@pytest.mark.usefixtures("oidc_auth")
+async def test_options_success(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test options success."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == OPTIONS_INPUT
+    mock_validate.assert_awaited_once_with(
+        hass, get_identity_provider(mock_config_entry.data, OPTIONS_INPUT)
+    )
+
+
+@pytest.mark.usefixtures("oidc_auth")
+async def test_options_invalid_scopes_recovers(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test options map invalid scopes and recover."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    mock_validate.side_effect = [IdentityProviderError("invalid_scopes"), None]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**OPTIONS_INPUT, CONF_SCOPES: "profile email"}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_scopes"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+@pytest.mark.usefixtures("oidc_auth")
+async def test_options_provision_stores_interval(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test provision options store the revalidation interval."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], PROVISION_OPTIONS
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == PROVISION_OPTIONS
+    mock_validate.assert_awaited_once_with(
+        hass, get_identity_provider(mock_config_entry.data, PROVISION_OPTIONS)
+    )
+
+
+@pytest.mark.usefixtures("oidc_auth", "mock_setup_entry")
+async def test_reconfigure_advanced_public_client(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test advanced reconfigure can switch to a public insecure client."""
+    # The helper can't start the flow with advanced options.
+    # pylint: disable-next=home-assistant-test-flow-start-helper
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": SOURCE_RECONFIGURE,
+            "entry_id": mock_config_entry.entry_id,
+            "show_advanced_options": True,
+        },
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_CLIENT_ID: "public-client",
+            CONF_CLIENT_SECRET: "",
+            CONF_ALLOW_INSECURE_TRANSPORT: True,
+        },
+    )
+
+    data = {
+        CONF_ISSUER: ISSUER,
+        CONF_CLIENT_ID: "public-client",
+        CONF_ALLOW_INSECURE_TRANSPORT: True,
+    }
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert dict(mock_config_entry.data) == data
+    mock_validate.assert_awaited_once_with(
+        hass, get_identity_provider(data, mock_config_entry.options)
+    )
+
+
+@pytest.mark.usefixtures("oidc_auth")
+async def test_options_unknown_recovers(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test unexpected options errors and recovery."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    mock_validate.side_effect = [Exception("Boom"), None]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "unknown"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
