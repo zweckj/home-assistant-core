@@ -56,8 +56,6 @@
       'admin_group': None,
       'display_name_claim': 'name',
       'issuer': 'https://idp.example.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'profile',
@@ -102,8 +100,6 @@
       'admin_group': None,
       'display_name_claim': 'name',
       'issuer': 'https://idp.example.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'profile',
