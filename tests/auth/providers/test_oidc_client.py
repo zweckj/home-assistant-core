@@ -1,19 +1,23 @@
 """Test the OIDC protocol clients."""
 
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 
 from homeassistant.auth.providers.oidc.client import (
+    Identity,
     OAuth2IdentityClient,
     OidcClient,
     OidcDiscoveryError,
     OidcError,
     OidcInvalidGrantError,
+    OidcSignInError,
     OidcTokenError,
     OidcTransientError,
+    TokenResponse,
     async_bearer_get,
     async_discover,
 )
@@ -63,12 +67,89 @@ def discovery_document(**overrides: Any) -> dict[str, Any]:
     } | overrides
 
 
-def test_accepts_issuer(hass: HomeAssistant) -> None:
-    """Test stored credential issuer matching."""
+async def test_oidc_identity(hass: HomeAssistant) -> None:
+    """Test the identity is the subject of the verified ID token."""
+    client = OidcClient(
+        hass, issuer=ISSUER, client_id=CLIENT_ID, account_name_claim="email"
+    )
+    claims = {"iss": ISSUER, "sub": "subject", "email": "alice@example.com"}
+
+    with patch.object(
+        client, "async_verify_id_token", AsyncMock(return_value=claims)
+    ) as verify:
+        identity = await client.async_identity(
+            TokenResponse(access_token="at", id_token="id"), nonce="nonce"
+        )
+
+    verify.assert_awaited_once_with("id", nonce="nonce", access_token="at")
+    assert identity == Identity(
+        subject="subject", account_name="alice@example.com", claims=claims
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "verify", "reason"),
+    [
+        pytest.param(
+            TokenResponse(access_token="at"),
+            AsyncMock(),
+            "missing_id_token",
+            id="no-id-token",
+        ),
+        pytest.param(
+            TokenResponse(access_token="at", id_token="id"),
+            AsyncMock(side_effect=OidcError("bad")),
+            "invalid_id_token",
+            id="rejected",
+        ),
+        pytest.param(
+            TokenResponse(access_token="at", id_token="id"),
+            AsyncMock(return_value={"iss": ISSUER}),
+            "missing_subject",
+            id="no-subject",
+        ),
+    ],
+)
+async def test_oidc_identity_refused(
+    hass: HomeAssistant, tokens: TokenResponse, verify: AsyncMock, reason: str
+) -> None:
+    """Test each way an ID token can fail names its abort reason."""
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
-    assert client.accepts_issuer(ISSUER)
-    assert not client.accepts_issuer("idp.example.com")
+    with (
+        patch.object(client, "async_verify_id_token", verify),
+        pytest.raises(OidcSignInError) as err,
+    ):
+        await client.async_identity(tokens, nonce="nonce")
+
+    assert err.value.reason == reason
+
+
+async def test_oauth2_identity(hass: HomeAssistant) -> None:
+    """Test the identity is the account the access token belongs to."""
+    client = _oauth2_client(hass)
+
+    await client.async_check()
+    identity = await client.async_identity(
+        TokenResponse(access_token="at"), nonce="nonce"
+    )
+
+    assert identity == Identity(subject="subject")
+
+
+async def test_oauth2_identity_refused(hass: HomeAssistant) -> None:
+    """Test a failed account lookup names its abort reason."""
+    client = _oauth2_client(hass)
+
+    with (
+        patch.object(
+            client, "async_fetch_identity", AsyncMock(side_effect=OidcError("down"))
+        ),
+        pytest.raises(OidcSignInError) as err,
+    ):
+        await client.async_identity(TokenResponse(access_token="at"), nonce="nonce")
+
+    assert err.value.reason == "authorize_failed"
 
 
 async def test_async_discover_does_not_compare_issuer(
@@ -103,7 +184,7 @@ def test_oidc_client_requires_an_https_issuer(hass: HomeAssistant) -> None:
         OidcClient(hass, issuer="http://idp.example.com", client_id=CLIENT_ID)
 
 
-def test_oauth2_authorize_url(hass: HomeAssistant) -> None:
+async def test_oauth2_authorize_url(hass: HomeAssistant) -> None:
     """Test the OAuth2 client builds a PKCE authorization URL."""
     client = _oauth2_client(
         hass,
@@ -111,9 +192,10 @@ def test_oauth2_authorize_url(hass: HomeAssistant) -> None:
         scopes=("read:user", "user:email"),
     )
 
-    url = client.async_authorize_url(
+    url = await client.async_authorize_url(
         redirect_uri="https://ha.example.com/auth/callback",
         state="state",
+        nonce="nonce",
         code_verifier=CODE_VERIFIER,
     )
     query = parse_qs(urlparse(url).query)
@@ -235,8 +317,7 @@ def test_oauth2_allows_insecure_transport(hass: HomeAssistant) -> None:
         allow_insecure_transport=True,
     )
 
-    assert client.accepts_issuer("http://api.example.com")
-    assert not client.accepts_issuer(OAUTH2_ISSUER)
+    assert client.issuer == "http://api.example.com"
 
 
 async def test_bearer_get_sends_the_token_and_headers(
