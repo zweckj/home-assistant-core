@@ -84,6 +84,7 @@ LOGIN_CALLBACK_URL = f"{REDIRECT_BASE}/auth/login_callback"
 REDIRECT_URI = f"{REDIRECT_BASE}/auth/login_callback"
 IDP_ID = "test-idp"
 IDP_DOMAIN = "openid_connect"
+ADMIN_GROUP = "home_assistant_admin"
 
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
 JWKS_URL = f"{ISSUER}/jwks"
@@ -100,7 +101,7 @@ def make_spec(
     account_name_claim: str | None = None,
     username_claim: str = DEFAULT_USERNAME_CLAIM,
     display_name_claim: str = DEFAULT_DISPLAY_NAME_CLAIM,
-    admin_group: str | None = "home_assistant_admin",
+    admin_group: str | None = ADMIN_GROUP,
     accounts: AccountPolicy = AccountPolicy.PROVISION,
     revalidate_interval: int = DEFAULT_REVALIDATE_INTERVAL,
     allow_insecure_transport: bool = False,
@@ -1182,112 +1183,102 @@ async def _sign_in_twice(
 
 
 @pytest.mark.parametrize(
-    ("second_groups", "expected_admin"),
+    ("first_groups", "local_group_ids", "owner", "later_groups", "group_ids"),
     [
-        (["home_assistant_admin"], True),
-        (["something-else"], False),
-        ([], False),
-        (None, False),
+        pytest.param(
+            [ADMIN_GROUP],
+            [GROUP_ID_ADMIN],
+            False,
+            [[ADMIN_GROUP]],
+            {GROUP_ID_ADMIN},
+            id="keeps-group",
+        ),
+        pytest.param(
+            [ADMIN_GROUP],
+            [GROUP_ID_ADMIN],
+            False,
+            [["something-else"]],
+            {GROUP_ID_USER},
+            id="loses-group",
+        ),
+        pytest.param(
+            [ADMIN_GROUP],
+            [GROUP_ID_ADMIN],
+            False,
+            [[]],
+            {GROUP_ID_USER},
+            id="empty-groups",
+        ),
+        pytest.param(
+            [ADMIN_GROUP],
+            [GROUP_ID_ADMIN],
+            False,
+            [None],
+            {GROUP_ID_USER},
+            id="claim-gone",
+        ),
+        pytest.param(
+            ["users"],
+            [GROUP_ID_USER],
+            False,
+            [["users", ADMIN_GROUP]],
+            {GROUP_ID_ADMIN, GROUP_ID_USER},
+            id="gains-group",
+        ),
+        pytest.param(
+            [],
+            [GROUP_ID_ADMIN],
+            False,
+            [[]],
+            {GROUP_ID_ADMIN},
+            id="never-granted",
+        ),
+        pytest.param(
+            [],
+            [GROUP_ID_ADMIN],
+            False,
+            [[ADMIN_GROUP], []],
+            {GROUP_ID_USER},
+            id="local-admin-seen-in-group-then-loses-it",
+        ),
+        pytest.param(
+            [],
+            [GROUP_ID_READ_ONLY],
+            False,
+            [[ADMIN_GROUP], []],
+            {GROUP_ID_READ_ONLY},
+            id="demoted-to-previous-group",
+        ),
+        pytest.param(
+            [ADMIN_GROUP],
+            [GROUP_ID_ADMIN],
+            True,
+            [[]],
+            {GROUP_ID_ADMIN},
+            id="owner",
+        ),
     ],
-    ids=["keeps-group", "loses-group", "empty-groups", "claim-gone"],
 )
+@pytest.mark.usefixtures("provider")
 async def test_login_syncs_admin_from_the_groups_claim(
     manager: auth.AuthManager,
-    provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
-    second_groups: list[str] | None,
-    expected_admin: bool,
+    first_groups: list[str],
+    local_group_ids: list[str],
+    owner: bool,
+    later_groups: list[list[str] | None],
+    group_ids: set[str],
 ) -> None:
-    """Test rights granted through the admin group are taken away with it."""
-    user = await _sign_in_twice(
-        manager,
-        mock_idp,
-        first={"groups": ["home_assistant_admin"]},
-        second={"groups": second_groups},
-    )
-
-    assert user.is_admin is expected_admin
-
-
-async def test_login_promotes_a_user_who_gains_the_group(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test joining the admin group is picked up on the next login."""
-    user = await _sign_in_twice(
-        manager,
-        mock_idp,
-        first={"groups": ["users"]},
-        second={"groups": ["users", "home_assistant_admin"]},
-    )
-
-    assert user.is_admin
-
-
-async def test_login_keeps_an_admin_the_identity_provider_never_granted(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test an account never seen in the admin group is left alone."""
-    result = await _sign_in(manager, mock_idp, groups=[])
+    """Test the admin group only moves rights the identity provider granted."""
+    result = await _sign_in(manager, mock_idp, groups=first_groups)
     user = await manager.async_get_or_create_user(result["result"])
-    await manager.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
+    await manager.async_update_user(user, group_ids=local_group_ids)
+    user.is_owner = owner
 
-    await _sign_in(manager, mock_idp, groups=[])
+    for groups in later_groups:
+        await _sign_in(manager, mock_idp, groups=groups)
 
-    assert user.is_admin
-
-
-async def test_login_strips_a_pre_existing_admin_that_loses_the_group(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test seeing the group once puts the rights under the identity provider."""
-    result = await _sign_in(manager, mock_idp, groups=[])
-    user = await manager.async_get_or_create_user(result["result"])
-    await manager.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
-
-    await _sign_in(manager, mock_idp, groups=["home_assistant_admin"])
-    await _sign_in(manager, mock_idp, groups=[])
-
-    assert not user.is_admin
-
-
-async def test_login_restores_the_group_a_demoted_user_came_from(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test a demotion gives back the rights the account had, not more."""
-    result = await _sign_in(manager, mock_idp, groups=[])
-    user = await manager.async_get_or_create_user(result["result"])
-    await manager.async_update_user(user, group_ids=[GROUP_ID_READ_ONLY])
-
-    await _sign_in(manager, mock_idp, groups=["home_assistant_admin"])
-    assert user.is_admin
-
-    await _sign_in(manager, mock_idp, groups=[])
-
-    assert not user.is_admin
-    assert [group.id for group in user.groups] == [GROUP_ID_READ_ONLY]
-
-
-async def test_login_never_demotes_the_owner(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test the owner keeps their rights, so nobody can lock the instance out."""
-    result = await _sign_in(manager, mock_idp, groups=["home_assistant_admin"])
-    user = await manager.async_get_or_create_user(result["result"])
-    user.is_owner = True
-
-    await _sign_in(manager, mock_idp, groups=[])
-
-    assert user.is_admin
+    assert {group.id for group in user.groups} == group_ids
 
 
 async def test_login_does_not_rename_an_existing_user(
@@ -1371,7 +1362,7 @@ async def test_login_flow_reads_claims_from_userinfo(
     [
         pytest.param(None, False, id="userinfo-only-group"),
         pytest.param([], False, id="empty-id-token-groups"),
-        pytest.param(["home_assistant_admin"], True, id="id-token-admin-group"),
+        pytest.param([ADMIN_GROUP], True, id="id-token-admin-group"),
     ],
 )
 @pytest.mark.usefixtures("provider")
@@ -1386,7 +1377,7 @@ async def test_login_flow_uses_id_token_groups_when_enriching_profile(
         "sub": SUBJECT,
         "name": "Alice",
         "preferred_username": "alice",
-        "groups": ["home_assistant_admin"],
+        "groups": [ADMIN_GROUP],
     }
     id_token_claims = {
         "name": None,
@@ -1631,14 +1622,14 @@ async def test_pending_credentials_create_one_user(
 @pytest.mark.parametrize(
     ("groups", "expected_group"),
     [
-        (["home_assistant_admin"], "system-admin"),
-        (["users", "home_assistant_admin"], "system-admin"),
+        ([ADMIN_GROUP], "system-admin"),
+        (["users", ADMIN_GROUP], "system-admin"),
         ("users home_assistant_admin", "system-admin"),
         (["users"], "system-users"),
         ([], "system-users"),
         (None, "system-users"),
-        ("home_assistant_admin", "system-admin"),
-        ([{"name": "home_assistant_admin"}], "system-users"),
+        (ADMIN_GROUP, "system-admin"),
+        ([{"name": ADMIN_GROUP}], "system-users"),
     ],
     ids=[
         "admin",
@@ -1691,7 +1682,7 @@ async def test_user_meta_without_an_admin_group_configured(
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await provider.child.async_complete_login(
         credentials,
-        {"sub": SUBJECT, "groups": ["home_assistant_admin"]},
+        {"sub": SUBJECT, "groups": [ADMIN_GROUP]},
         oidc_auth.TokenResponse(access_token="at"),
     )
 
@@ -2111,30 +2102,86 @@ async def _non_owner_user(manager: auth.AuthManager) -> auth_models.User:
     return await manager.async_create_user("Alice")
 
 
-async def _linked_admin(
+@pytest.mark.parametrize(
+    ("granted", "local_group_ids", "owner", "groups", "group_ids", "session_admin"),
+    [
+        pytest.param(
+            True,
+            [GROUP_ID_ADMIN],
+            False,
+            [],
+            {GROUP_ID_USER},
+            False,
+            id="withdrawn",
+        ),
+        pytest.param(
+            True,
+            [GROUP_ID_ADMIN, GROUP_ID_READ_ONLY],
+            False,
+            [],
+            {GROUP_ID_READ_ONLY},
+            False,
+            id="withdrawn-keeps-other-groups",
+        ),
+        pytest.param(
+            False,
+            [GROUP_ID_USER],
+            False,
+            [ADMIN_GROUP],
+            {GROUP_ID_ADMIN, GROUP_ID_USER},
+            True,
+            id="granted",
+        ),
+        pytest.param(
+            True,
+            [GROUP_ID_ADMIN],
+            True,
+            [],
+            {GROUP_ID_ADMIN},
+            False,
+            id="owner",
+        ),
+        pytest.param(
+            False,
+            [GROUP_ID_ADMIN],
+            False,
+            [],
+            {GROUP_ID_ADMIN},
+            False,
+            id="never-granted",
+        ),
+        pytest.param(
+            True,
+            [GROUP_ID_ADMIN],
+            False,
+            None,
+            {GROUP_ID_ADMIN},
+            True,
+            id="claim-gone",
+        ),
+    ],
+)
+async def test_revalidation_syncs_admin_from_the_groups_claim(
+    hass: HomeAssistant,
     manager: auth.AuthManager,
     provider: OidcProvider,
-    *,
-    extra_group_ids: list[str] | None = None,
-) -> tuple[auth_models.User, auth_models.Credentials]:
-    """Return a user whose administrator rights came from the provider."""
+    mock_idp: AiohttpClientMocker,
+    granted: bool,
+    local_group_ids: list[str],
+    owner: bool,
+    groups: list[str] | None,
+    group_ids: set[str],
+    session_admin: bool,
+) -> None:
+    """Test a refreshed ID token moves only the rights the provider granted."""
     user = await _non_owner_user(manager)
+    user.is_owner = owner
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await manager.async_update_user(
-        user, group_ids=[GROUP_ID_ADMIN, *(extra_group_ids or [])]
-    )
+    await manager.async_update_user(user, group_ids=local_group_ids)
     await seed_session(
-        provider, credentials, refresh_token="rt", is_admin=True, due=True
+        provider, credentials, refresh_token="rt", is_admin=granted, due=True
     )
-    return user, credentials
-
-
-def _refresh_with_groups(
-    mock_idp: AiohttpClientMocker,
-    **claims: Any,
-) -> None:
-    """Answer the next refresh with a signed ID token."""
     mock_idp.post(
         TOKEN_URL,
         json={
@@ -2142,123 +2189,16 @@ def _refresh_with_groups(
             "token_type": "Bearer",
             "refresh_token": "rt2",
             "id_token": make_id_token(
-                ISSUER, CLIENT_ID, at_hash=expected_at_hash("at2"), **claims
+                ISSUER, CLIENT_ID, at_hash=expected_at_hash("at2"), groups=groups
             ),
         },
     )
 
-
-async def test_revalidation_withdraws_admin_the_provider_took_away(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test losing the admin group is applied without a new interactive login."""
-    user, credentials = await _linked_admin(manager, provider)
-    _refresh_with_groups(mock_idp, groups=[])
-
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
     await hass.async_block_till_done()
 
-    assert not user.is_admin
-    assert provider.root.data.sessions[credentials.id].is_admin is False
-
-
-async def test_revalidation_keeps_unrelated_groups_when_withdrawing_admin(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test a withdrawal only removes the group the provider granted."""
-    user, _ = await _linked_admin(
-        manager,
-        provider,
-        extra_group_ids=[GROUP_ID_READ_ONLY],
-    )
-    _refresh_with_groups(mock_idp, groups=[])
-
-    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
-    await hass.async_block_till_done()
-
-    assert not user.is_admin
-    assert [group.id for group in user.groups] == [GROUP_ID_READ_ONLY]
-
-
-async def test_revalidation_grants_admin_the_provider_added(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test joining the admin group is applied on the next refresh."""
-    user = await _non_owner_user(manager)
-    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await manager.async_link_user(user, credentials)
-    await manager.async_update_user(user, group_ids=[GROUP_ID_USER])
-    await seed_session(provider, credentials, refresh_token="rt", due=True)
-    _refresh_with_groups(mock_idp, groups=["home_assistant_admin"])
-
-    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
-    await hass.async_block_till_done()
-
-    assert user.is_admin
-    assert provider.root.data.sessions[credentials.id].is_admin is True
-
-
-async def test_revalidation_never_demotes_the_owner(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test the owner keeps their rights when the provider withdraws them."""
-    user, _ = await _linked_admin(manager, provider)
-    user.is_owner = True
-    _refresh_with_groups(mock_idp, groups=[])
-
-    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
-    await hass.async_block_till_done()
-
-    assert user.is_admin
-
-
-async def test_revalidation_keeps_admin_the_provider_never_granted(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test a locally appointed administrator is not demoted by a refresh."""
-    user = await _non_owner_user(manager)
-    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await manager.async_link_user(user, credentials)
-    await seed_session(provider, credentials, refresh_token="rt", due=True)
-    await manager.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
-    _refresh_with_groups(mock_idp, groups=[])
-
-    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
-    await hass.async_block_till_done()
-
-    assert user.is_admin
-
-
-async def test_revalidation_without_group_claims_leaves_admin_alone(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-) -> None:
-    """Test an ID token that omits the groups says nothing about entitlement."""
-    user, credentials = await _linked_admin(manager, provider)
-    _refresh_with_groups(mock_idp)
-
-    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
-    await hass.async_block_till_done()
-
-    assert user.is_admin
-    assert provider.root.data.sessions[credentials.id].is_admin is True
+    assert {group.id for group in user.groups} == group_ids
+    assert provider.root.data.sessions[credentials.id].is_admin is session_admin
 
 
 async def test_revalidation_signs_out_revoked_users(
@@ -3826,7 +3766,7 @@ async def test_revalidation_does_not_overwrite_a_login_during_id_token_checks(
     async def verify_id_token(*args: Any, **kwargs: Any) -> dict[str, Any]:
         verify_started.set()
         await release_verify.wait()
-        return {"sub": SUBJECT, "groups": ["home_assistant_admin"]}
+        return {"sub": SUBJECT, "groups": [ADMIN_GROUP]}
 
     client = provider.child.async_client()
     with (
