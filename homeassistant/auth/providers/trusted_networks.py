@@ -101,12 +101,6 @@ class TrustedNetworksAuthProvider(AuthProvider):
 
         return [ip_network(trusted_proxy) for trusted_proxy in http.trusted_proxies]
 
-    @callback
-    @override
-    def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
-        """Return False, as a trusted network login only works on that network."""
-        return False
-
     @override
     async def async_login_flow(
         self, context: AuthFlowContext | None
@@ -209,6 +203,12 @@ class TrustedNetworksAuthProvider(AuthProvider):
 
         if is_cloud_connection(self.hass):
             raise InvalidAuthError("Can't allow access from Home Assistant Cloud")
+
+    @callback
+    @override
+    def async_is_fallback_login(self, credentials: Credentials) -> bool:
+        """Return False, as a trusted network login only works on that network."""
+        return False
 
     @callback
     @override
