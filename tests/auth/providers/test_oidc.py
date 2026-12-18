@@ -28,11 +28,13 @@ from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_READ_ONLY, GROUP_I
 from homeassistant.auth.models import AuthFlowResult
 from homeassistant.auth.providers import insecure_example, oidc as oidc_auth
 from homeassistant.auth.providers.oidc.client import (
+    Identity,
     OidcClient,
     OidcDiscoveryError,
     OidcError,
     OidcIdTokenError,
     OidcInvalidGrantError,
+    OidcSignInError,
     OidcTokenError,
     OidcTransientError,
 )
@@ -3385,7 +3387,7 @@ async def test_oauth2_token_error_body_fails(
     )
 
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "authorize_failed"
+    assert result["reason"] == "token_request_failed"
 
 
 async def test_finish_oauth2_abort_branches(manager: auth.AuthManager) -> None:
@@ -3396,67 +3398,18 @@ async def test_finish_oauth2_abort_branches(manager: auth.AuthManager) -> None:
     flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
     client = AsyncMock()
     client.issuer = PROFILE_ISSUER
-    client.async_exchange_code.return_value = oidc_auth.TokenResponse(access_token="at")
-    client.async_fetch_identity.return_value = (SUBJECT, None)
+    client.async_identity.return_value = Identity(subject=SUBJECT)
+    tokens = oidc_auth.TokenResponse(access_token="at")
 
-    result = await flow._async_finish_oauth2(client, child.generation)
+    result, _ = await flow._async_sign_in(client, tokens, child.generation)
     assert result["reason"] == "user_not_allowed"
 
     flow = oidc_auth.OidcLoginFlow(child)
     flow._code = "code"
     flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
     child.async_suspend()
-    result = await flow._async_finish_oauth2(client, child.generation - 1)
+    result, _ = await flow._async_sign_in(client, tokens, child.generation - 1)
     assert result["reason"] == "configuration_changed"
-
-
-class _TenantClient(OidcClient):
-    """OIDC client that keys credentials by a tenant claim."""
-
-    def canonical_issuer(self, claims: dict[str, Any]) -> str:
-        """Return the issuer of the tenant."""
-        return f"{self.issuer}/{claims['tid']}"
-
-    def accepts_issuer(self, issuer: str) -> bool:
-        """Accept the issuer of any tenant."""
-        return issuer.startswith(f"{self.issuer}/")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _TenantOpenIDConnect(OpenIDConnect):
-    """OpenID Connect with an issuer per tenant."""
-
-    protocol_name = "test_tenant"
-    client_class = _TenantClient
-
-
-async def test_client_hooks_key_credentials(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
-) -> None:
-    """Test a protocol's client decides the issuer credentials are keyed by."""
-    await provider.root.async_register_identity_provider(
-        IDP_ID,
-        domain=IDP_DOMAIN,
-        title="Example ID",
-        spec=IdentityProvider(
-            client_id=CLIENT_ID,
-            protocol=_TenantOpenIDConnect(issuer=ISSUER),
-            accounts=AccountPolicy.PROVISION,
-            revalidate_interval=timedelta(minutes=5),
-        ),
-    )
-    child = provider.root.async_get_child_provider(IDP_ID)
-    assert isinstance(child, oidc_auth.OidcIdentityProvider)
-
-    result = await _complete_login(manager, mock_idp, signing_key, jwks, tid="abc")
-
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["result"].data["issuer"] == f"{ISSUER}/abc"
-    assert child.async_can_login_with_credentials(result["result"])
 
 
 async def test_dormant_children_after_restart_validate_existing_tokens(
@@ -4070,55 +4023,24 @@ async def test_child_flow_provider_unavailable(
     assert result["reason"] == "provider_unavailable"
 
 
-@pytest.mark.parametrize(
-    ("exchange_result", "verify_result", "reason"),
-    [
-        pytest.param(
-            OidcError("token failed"), None, "token_request_failed", id="token"
-        ),
-        pytest.param(
-            oidc_auth.TokenResponse(
-                access_token="at", refresh_token="rt", id_token="id"
-            ),
-            OidcError("bad id"),
-            "invalid_id_token",
-            id="id-token",
-        ),
-        pytest.param(
-            oidc_auth.TokenResponse(
-                access_token="at", refresh_token="rt", id_token="id"
-            ),
-            {"iss": ISSUER},
-            "missing_subject",
-            id="subject",
-        ),
-    ],
-)
-async def test_finish_oidc_abort_branches(
+async def test_sign_in_aborts_with_the_reason_of_the_client(
     provider: OidcProvider,
-    exchange_result: oidc_auth.TokenResponse | OidcError,
-    verify_result: dict[str, Any] | OidcError | None,
-    reason: str,
 ) -> None:
-    """Test OIDC finish abort branches."""
+    """Test a refused identity aborts with the reason the client names."""
     flow = oidc_auth.OidcLoginFlow(provider.child)
-    flow._code = "code"
-    flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
     client = AsyncMock()
-    if isinstance(exchange_result, OidcError):
-        client.async_exchange_code.side_effect = exchange_result
-    else:
-        client.async_exchange_code.return_value = exchange_result
-    if isinstance(verify_result, OidcError):
-        client.async_verify_id_token.side_effect = verify_result
-    else:
-        client.async_verify_id_token.return_value = verify_result
-
-    result = await flow._async_finish_oidc(
-        client, provider.child.spec.protocol, provider.child.generation
+    client.async_identity.side_effect = OidcSignInError(
+        "missing_subject", "ID token has no subject claim"
     )
 
-    assert result["reason"] == reason
+    result, keep_refresh_token = await flow._async_sign_in(
+        client,
+        oidc_auth.TokenResponse(access_token="at", refresh_token="rt", id_token="id"),
+        provider.child.generation,
+    )
+
+    assert result["reason"] == "missing_subject"
+    assert keep_refresh_token is False
 
 
 async def test_root_remaining_lifecycle_branches(
@@ -4384,22 +4306,24 @@ async def test_finish_oidc_login_completion_failure(
     flow._code = "code"
     flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
     client = AsyncMock()
-    client.async_exchange_code.return_value = oidc_auth.TokenResponse(
-        access_token="at", refresh_token="rt", id_token="id"
+    client.issuer = ISSUER
+    client.async_identity.return_value = Identity(
+        subject=SUBJECT, claims={"iss": ISSUER, "sub": SUBJECT, "name": "Alice"}
     )
-    client.async_verify_id_token.return_value = {"iss": ISSUER, "sub": SUBJECT}
-    client.canonical_issuer = Mock(return_value=ISSUER)
 
     with patch.object(
         provider.child,
         "async_complete_login",
         AsyncMock(side_effect=auth.InvalidAuthError("failed")),
     ):
-        result = await flow._async_finish_oidc(
-            client, provider.child.spec.protocol, provider.child.generation
+        result, keep_refresh_token = await flow._async_sign_in(
+            client,
+            oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+            provider.child.generation,
         )
 
     assert result["reason"] == "authorize_failed"
+    assert keep_refresh_token is False
 
 
 async def test_end_admin_session_skips_user_without_admin_group(

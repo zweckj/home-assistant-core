@@ -37,15 +37,16 @@ from ...models import (
 from .. import AUTH_PROVIDER_SCHEMA, AUTH_PROVIDERS, AuthProvider, LoginFlow
 from .client import (
     IdentityClient,
-    OAuth2IdentityClient,
     OidcClient,
     OidcError,
     OidcInsecureTransportError,
     OidcInvalidGrantError,
+    OidcSignInError,
     OidcTransientError,
     ProviderMetadata,
     TokenResponse,
     async_discover,
+    claim_as_str,
 )
 from .const import (
     CONF_ISSUER,
@@ -105,11 +106,6 @@ def async_get_provider(hass: HomeAssistant) -> OidcAuthProvider | None:
     return provider if isinstance(provider, OidcAuthProvider) else None
 
 
-def _claim_as_str(value: Any) -> str | None:
-    """Return a claim that has to be a string."""
-    return value if isinstance(value, str) else None
-
-
 def _claim_as_list(value: Any) -> list[str]:
     """Return a claim that may be a list or a space separated string."""
     if isinstance(value, str):
@@ -121,12 +117,12 @@ def _claim_as_list(value: Any) -> list[str]:
 
 def _username_from(spec: OpenIDConnect, claims: Mapping[str, Any]) -> str | None:
     """Return the username a set of claims maps to."""
-    return _claim_as_str(claims.get(spec.username_claim))
+    return claim_as_str(claims.get(spec.username_claim))
 
 
 def _display_name_from(spec: OpenIDConnect, claims: Mapping[str, Any]) -> str | None:
     """Return the display name a set of claims maps to."""
-    return _claim_as_str(claims.get(spec.display_name_claim))
+    return claim_as_str(claims.get(spec.display_name_claim))
 
 
 def _grants_admin(spec: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
@@ -192,9 +188,8 @@ async def async_validate_identity_provider(
     """Validate a spec the way registration does, and reach its discovery document."""
     validated = validate_identity_provider(spec)
     client = _build_client(hass, validated)
-    if isinstance(client, OidcClient):
-        with _discovery_errors():
-            await client.async_metadata()
+    with _discovery_errors():
+        await client.async_check()
     return validated
 
 
@@ -606,10 +601,11 @@ class OidcIdentityProvider(AuthProvider):
     @override
     def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
         """Return if these credentials are usable as a fallback login."""
-        if not self.active:
-            return False
-        issuer = credentials.data.get(CONF_ISSUER)
-        return isinstance(issuer, str) and self.async_client().accepts_issuer(issuer)
+        # Credentials of an issuer the provider was moved away from can't sign in.
+        return (
+            self.active
+            and credentials.data.get(CONF_ISSUER) == self.async_client().issuer
+        )
 
     @callback
     def async_redirect_uri(self) -> str:
@@ -1012,7 +1008,6 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         self._error: str | None = None
         self._generation: int | None = None
         self._client: IdentityClient | None = None
-        self._protocol: ProtocolSpec | None = None
 
     @override
     async def async_step_init(
@@ -1035,31 +1030,17 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         # whether the identity provider was reconfigured in between.
         self._generation = provider.generation
         self._client = client = provider.async_client()
-        self._protocol = protocol = provider.spec.protocol
         state = self._auth_manager.login_flow.async_encode_external_state(self.flow_id)
-        if isinstance(client, OAuth2IdentityClient):
-            url = client.async_authorize_url(
+        try:
+            url = await client.async_authorize_url(
                 redirect_uri=self._redirect_uri,
                 state=state,
+                nonce=self._nonce,
                 code_verifier=self._code_verifier,
             )
-            return self.async_external_step(step_id="authorize", url=url)
-
-        assert isinstance(client, OidcClient)
-        assert isinstance(protocol, OpenIDConnect)
-        try:
-            metadata = await client.async_metadata()
         except OidcError as err:
             _LOGGER.error("Could not reach the identity provider: %s", err)
             return self.async_abort(reason="provider_unavailable")
-        url = client.async_authorize_url(
-            metadata,
-            redirect_uri=self._redirect_uri,
-            state=state,
-            nonce=self._nonce,
-            code_verifier=self._code_verifier,
-            scopes=list(protocol.scopes),
-        )
         return self.async_external_step(step_id="authorize", url=url)
 
     async def async_step_authorize(
@@ -1092,21 +1073,10 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         ):
             return self.async_abort(reason="configuration_changed")
 
-        if isinstance(client, OAuth2IdentityClient):
-            return await self._async_finish_oauth2(client, generation)
-        assert isinstance(client, OidcClient)
-        assert isinstance(self._protocol, OpenIDConnect)
-        return await self._async_finish_oidc(client, self._protocol, generation)
-
-    async def _async_finish_oidc(
-        self, client: OidcClient, protocol: OpenIDConnect, generation: int
-    ) -> AuthFlowResult:
-        """Finish an OpenID Connect flow."""
-        provider = self._auth_provider
         try:
             tokens = await client.async_exchange_code(
-                code=cast(str, self._code),
-                redirect_uri=cast(str, self._redirect_uri),
+                code=self._code,
+                redirect_uri=self._redirect_uri,
                 code_verifier=self._code_verifier,
             )
         except OidcError as err:
@@ -1115,104 +1085,87 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
 
         keep_refresh_token = False
         try:
-            if tokens.id_token is None:
-                _LOGGER.error("Identity provider did not return an ID token")
-                return self.async_abort(reason="missing_id_token")
-            try:
-                claims = await client.async_verify_id_token(
-                    tokens.id_token,
-                    nonce=self._nonce,
-                    access_token=tokens.access_token,
-                )
-            except OidcError as err:
-                _LOGGER.error("Rejected the ID token: %s", err)
-                return self.async_abort(reason="invalid_id_token")
-            if not (subject := claims.get("sub")):
-                _LOGGER.error("ID token has no subject claim")
-                return self.async_abort(reason="missing_subject")
-
-            async with provider.async_config_guard(generation) as config_is_current:
-                if not config_is_current:
-                    return self.async_abort(reason="configuration_changed")
-                issuer = client.canonical_issuer(claims)
-                account_name = (
-                    _claim_as_str(claims.get(protocol.account_name_claim))
-                    if protocol.account_name_claim
-                    else None
-                )
-                credentials = await provider.async_get_or_create_credentials(
-                    {
-                        CONF_ISSUER: issuer,
-                        CONF_SUBJECT: str(subject),
-                    }
-                    | ({CONF_ACCOUNT_NAME: account_name} if account_name else {})
-                )
-                if (
-                    credentials.is_new
-                    and not self.context.get("link_user")
-                    and provider.record.accounts is AccountPolicy.LINK
-                ):
-                    return self.async_abort(reason="user_not_allowed")
-
-            replaced_refresh_token = None
-            if provider.record.accounts is AccountPolicy.PROVISION:
-                # Fetched outside the guard, which every login waits for.
-                profile_claims = claims
-                if credentials.is_new and _needs_userinfo(protocol, claims):
-                    try:
-                        profile_claims = await client.async_merge_userinfo(
-                            claims, tokens.access_token
-                        )
-                    except OidcError as err:
-                        _LOGGER.error("Could not read the userinfo endpoint: %s", err)
-                        return self.async_abort(reason="userinfo_failed")
-
-                async with provider.async_config_guard(generation) as config_is_current:
-                    if not config_is_current:
-                        return self.async_abort(reason="configuration_changed")
-                    try:
-                        replaced_refresh_token = await provider.async_complete_login(
-                            credentials,
-                            claims,
-                            tokens,
-                            profile_claims=profile_claims,
-                        )
-                    except InvalidAuthError:
-                        return self.async_abort(reason="authorize_failed")
-                    keep_refresh_token = True
-
-            if replaced_refresh_token is not None:
-                await client.async_revoke_token(replaced_refresh_token)
-            return await self.async_finish(credentials)
+            result, keep_refresh_token = await self._async_sign_in(
+                client, tokens, generation
+            )
         finally:
+            # A refresh token is only kept for a session that was stored.
             if not keep_refresh_token and tokens.refresh_token is not None:
                 await client.async_revoke_token(tokens.refresh_token)
+        return result
 
-    async def _async_finish_oauth2(
-        self, client: OAuth2IdentityClient, generation: int
-    ) -> AuthFlowResult:
-        """Finish a plain OAuth2 flow, which can only link accounts."""
+    async def _async_sign_in(
+        self, client: IdentityClient, tokens: TokenResponse, generation: int
+    ) -> tuple[AuthFlowResult, bool]:
+        """Sign the identity in; return the result and if its refresh token is kept."""
         provider = self._auth_provider
         try:
-            tokens = await client.async_exchange_code(
-                code=cast(str, self._code),
-                redirect_uri=cast(str, self._redirect_uri),
-                code_verifier=self._code_verifier,
-            )
-            subject, account_name = await client.async_fetch_identity(
-                tokens.access_token
-            )
-        except OidcError as err:
-            _LOGGER.error("Could not finish the OAuth2 flow: %s", err)
-            return self.async_abort(reason="authorize_failed")
+            identity = await client.async_identity(tokens, nonce=self._nonce)
+        except OidcSignInError as err:
+            _LOGGER.error("%s", err)
+            return self.async_abort(reason=err.reason), False
 
         async with provider.async_config_guard(generation) as config_is_current:
             if not config_is_current:
-                return self.async_abort(reason="configuration_changed")
+                return self.async_abort(reason="configuration_changed"), False
             credentials = await provider.async_get_or_create_credentials(
-                {CONF_ISSUER: client.issuer, CONF_SUBJECT: subject}
-                | ({CONF_ACCOUNT_NAME: account_name} if account_name else {})
+                {CONF_ISSUER: client.issuer, CONF_SUBJECT: identity.subject}
+                | (
+                    {CONF_ACCOUNT_NAME: identity.account_name}
+                    if identity.account_name
+                    else {}
+                )
             )
-            if credentials.is_new and not self.context.get("link_user"):
-                return self.async_abort(reason="user_not_allowed")
-        return await self.async_finish(credentials)
+            if (
+                credentials.is_new
+                and not self.context.get("link_user")
+                and provider.record.accounts is AccountPolicy.LINK
+            ):
+                return self.async_abort(reason="user_not_allowed"), False
+
+        if provider.record.accounts is AccountPolicy.LINK:
+            return await self.async_finish(credentials), False
+        # Only OpenID Connect may provision, so there are verified claims.
+        return await self._async_provision(
+            cast(OidcClient, client),
+            credentials,
+            cast(dict[str, Any], identity.claims),
+            tokens,
+            generation,
+        )
+
+    async def _async_provision(
+        self,
+        client: OidcClient,
+        credentials: Credentials,
+        claims: dict[str, Any],
+        tokens: TokenResponse,
+        generation: int,
+    ) -> tuple[AuthFlowResult, bool]:
+        """Store the session of a provisioning sign-in."""
+        provider = self._auth_provider
+        protocol = cast(OpenIDConnect, provider.spec.protocol)
+        # Fetched outside the guard, which every login waits for.
+        profile_claims = claims
+        if credentials.is_new and _needs_userinfo(protocol, claims):
+            try:
+                profile_claims = await client.async_merge_userinfo(
+                    claims, tokens.access_token
+                )
+            except OidcError as err:
+                _LOGGER.error("Could not read the userinfo endpoint: %s", err)
+                return self.async_abort(reason="userinfo_failed"), False
+
+        async with provider.async_config_guard(generation) as config_is_current:
+            if not config_is_current:
+                return self.async_abort(reason="configuration_changed"), False
+            try:
+                replaced_refresh_token = await provider.async_complete_login(
+                    credentials, claims, tokens, profile_claims=profile_claims
+                )
+            except InvalidAuthError:
+                return self.async_abort(reason="authorize_failed"), False
+
+        if replaced_refresh_token is not None:
+            await client.async_revoke_token(replaced_refresh_token)
+        return await self.async_finish(credentials), True

@@ -40,6 +40,7 @@ from .const import (
     ALLOWED_ID_TOKEN_ALGORITHMS,
     CLOCK_SKEW_LEEWAY,
     DEFAULT_ID_TOKEN_ALGORITHM,
+    DEFAULT_SCOPES,
     DISCOVERY_CACHE_TTL,
     DISCOVERY_PATH,
     HTTP_TIMEOUT,
@@ -108,6 +109,15 @@ class OidcInsecureTransportError(OidcError):
     """Raised when a login would run over a connection that is not private."""
 
 
+class OidcSignInError(OidcError):
+    """Raised when a sign-in returned no usable identity, naming the abort reason."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        """Initialize the error."""
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ProviderMetadata:
     """The parts of the discovery document that we use."""
@@ -130,6 +140,21 @@ class TokenResponse:
     access_token: str
     id_token: str | None = None
     refresh_token: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class Identity:
+    """Who signed in at the identity provider."""
+
+    subject: str
+    account_name: str | None = None
+    # The verified ID token claims; None without OpenID Connect.
+    claims: dict[str, Any] | None = None
+
+
+def claim_as_str(value: Any) -> str | None:
+    """Return a claim that has to be a string."""
+    return value if isinstance(value, str) else None
 
 
 def _https_url(allow_http: bool) -> Callable[[str], str]:
@@ -373,9 +398,28 @@ async def async_bearer_get(
 class IdentityClient(ABC):
     """Sign users in at an identity provider."""
 
+    # Keys the credentials of this identity provider, with the subject.
+    issuer: str
+
     @abstractmethod
-    def accepts_issuer(self, issuer: str) -> bool:
-        """Return whether a stored credential issuer belongs to this client."""
+    async def async_check(self) -> None:
+        """Raise OidcError if the identity provider is known to be unusable."""
+
+    @abstractmethod
+    async def async_authorize_url(
+        self, *, redirect_uri: str, state: str, nonce: str, code_verifier: str
+    ) -> str:
+        """Return the URL to send the user to."""
+
+    @abstractmethod
+    async def async_exchange_code(
+        self, *, code: str, redirect_uri: str, code_verifier: str
+    ) -> TokenResponse:
+        """Exchange an authorization code for tokens."""
+
+    @abstractmethod
+    async def async_identity(self, tokens: TokenResponse, *, nonce: str) -> Identity:
+        """Return who signed in, raising OidcSignInError."""
 
     @abstractmethod
     async def async_revoke_token(self, token: str) -> None:
@@ -385,9 +429,9 @@ class IdentityClient(ABC):
 class OidcClient(IdentityClient):
     """Talk to an OpenID Connect provider on behalf of Home Assistant.
 
-    A provider that bends the issuer rules overrides canonical_issuer,
-    accepts_issuer and verify_issuer_claim. They only run once the signature,
-    audience and expiry of the ID token have been verified.
+    A provider that spells its issuer more than one way overrides
+    verify_issuer_claim. It only runs once the signature, audience and expiry
+    of the ID token have been verified.
     """
 
     def __init__(
@@ -398,6 +442,8 @@ class OidcClient(IdentityClient):
         client_id: str,
         client_secret: str | None = None,
         discovery_url: str | None = None,
+        scopes: Sequence[str] = DEFAULT_SCOPES,
+        account_name_claim: str | None = None,
         allow_insecure_transport: bool = False,
     ) -> None:
         """Initialize the client."""
@@ -407,6 +453,8 @@ class OidcClient(IdentityClient):
         self.issuer = issuer
         self.client_id = client_id
         self.client_secret = client_secret
+        self.scopes = tuple(scopes)
+        self.account_name_claim = account_name_claim
         self.discovery_url = _require_https(
             discovery_url or f"{issuer.rstrip('/')}{DISCOVERY_PATH}",
             "discovery_url",
@@ -443,30 +491,31 @@ class OidcClient(IdentityClient):
             self._metadata_fetched_at = time.time()
             return metadata
 
-    def async_authorize_url(
-        self,
-        metadata: ProviderMetadata,
-        *,
-        redirect_uri: str,
-        state: str,
-        nonce: str,
-        code_verifier: str,
-        scopes: list[str],
+    @override
+    async def async_check(self) -> None:
+        """Raise OidcError if the discovery document cannot be read."""
+        await self.async_metadata()
+
+    @override
+    async def async_authorize_url(
+        self, *, redirect_uri: str, state: str, nonce: str, code_verifier: str
     ) -> str:
         """Return the URL to send the user to."""
+        metadata = await self.async_metadata()
         return build_authorize_url(
             metadata.authorization_endpoint,
             client_id=self.client_id,
             redirect_uri=redirect_uri,
             state=state,
             extra={
-                "scope": " ".join(scopes),
+                "scope": " ".join(self.scopes),
                 "nonce": nonce,
                 "code_challenge": compute_code_challenge(code_verifier),
                 "code_challenge_method": PKCE_CHALLENGE_METHOD,
             },
         )
 
+    @override
     async def async_exchange_code(
         self, *, code: str, redirect_uri: str, code_verifier: str
     ) -> TokenResponse:
@@ -567,14 +616,30 @@ class OidcClient(IdentityClient):
             "The provider offers no ID token signing algorithm we accept"
         )
 
-    def canonical_issuer(self, claims: Mapping[str, Any]) -> str:
-        """Return the issuer used to key credentials for verified claims."""
-        return self.issuer
-
     @override
-    def accepts_issuer(self, issuer: str) -> bool:
-        """Return whether a stored credential issuer belongs to this client."""
-        return issuer == self.issuer
+    async def async_identity(self, tokens: TokenResponse, *, nonce: str) -> Identity:
+        """Return who the verified ID token names."""
+        if tokens.id_token is None:
+            raise OidcSignInError(
+                "missing_id_token", "Identity provider did not return an ID token"
+            )
+        try:
+            claims = await self.async_verify_id_token(
+                tokens.id_token, nonce=nonce, access_token=tokens.access_token
+            )
+        except OidcError as err:
+            raise OidcSignInError(
+                "invalid_id_token", f"Rejected the ID token: {err}"
+            ) from err
+        if not (subject := claims.get("sub")):
+            raise OidcSignInError("missing_subject", "ID token has no subject claim")
+        return Identity(
+            subject=str(subject),
+            account_name=claim_as_str(claims.get(self.account_name_claim))
+            if self.account_name_claim
+            else None,
+            claims=claims,
+        )
 
     def verify_issuer_claim(self, claims: Mapping[str, Any]) -> None:
         """Verify the issuer claim names this provider."""
@@ -769,10 +834,11 @@ class OAuth2IdentityClient(IdentityClient):
         self.token_auth_method = token_auth_method
         self.allow_insecure_transport = allow_insecure_transport
 
-    def async_authorize_url(
-        self, *, redirect_uri: str, state: str, code_verifier: str
+    @override
+    async def async_authorize_url(
+        self, *, redirect_uri: str, state: str, nonce: str, code_verifier: str
     ) -> str:
-        """Return the URL to send the user to."""
+        """Return the URL to send the user to; plain OAuth2 has no nonce."""
         extra = {
             "code_challenge": compute_code_challenge(code_verifier),
             "code_challenge_method": PKCE_CHALLENGE_METHOD,
@@ -787,6 +853,7 @@ class OAuth2IdentityClient(IdentityClient):
             extra=extra,
         )
 
+    @override
     async def async_exchange_code(
         self, *, code: str, redirect_uri: str, code_verifier: str
     ) -> TokenResponse:
@@ -804,14 +871,24 @@ class OAuth2IdentityClient(IdentityClient):
             self.hass, self.token_url, body, headers=headers
         )
 
+    @override
+    async def async_check(self) -> None:
+        """Do nothing; plain OAuth2 publishes nothing to check before a sign-in."""
+
     @abstractmethod
     async def async_fetch_identity(self, access_token: str) -> tuple[str, str | None]:
         """Return the subject and the optional account name for an access token."""
 
     @override
-    def accepts_issuer(self, issuer: str) -> bool:
-        """Return whether a stored credential issuer belongs to this client."""
-        return issuer == self.issuer
+    async def async_identity(self, tokens: TokenResponse, *, nonce: str) -> Identity:
+        """Return the account the access token belongs to."""
+        try:
+            subject, account_name = await self.async_fetch_identity(tokens.access_token)
+        except OidcError as err:
+            raise OidcSignInError(
+                "authorize_failed", f"Could not look up the account: {err}"
+            ) from err
+        return Identity(subject=subject, account_name=account_name)
 
     @override
     async def async_revoke_token(self, token: str) -> None:
