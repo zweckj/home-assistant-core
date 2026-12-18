@@ -20,9 +20,9 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 
 - `IdentityProvider`, `OpenIDConnect`, `AccountPolicy` and the claim rules are frozen, slotted dataclasses and enums without callables, imported from `homeassistant.components.auth`.
 - `OpenIDConnect` covers providers that follow the standard. A built-in integration whose identity provider does not brings a `ProtocolSpec` subclass, still a frozen dataclass, whose `create_client` returns its client:
-  - an `OidcClient` subclass overriding `canonical_issuer`, `accepts_issuer` or `verify_issuer_claim`, for issuers spelled more than one way. They run after the engine verified the signature, audience, expiry, `azp`, nonce and `at_hash`;
+  - an `OidcClient` subclass overriding `verify_issuer_claim`, for an issuer spelled more than one way. It runs after the engine verified the signature, audience, expiry, `azp`, nonce and `at_hash`;
   - an `OAuth2IdentityClient` subclass implementing `async_fetch_identity`, for an identity provider without OpenID Connect.
-  PKCE, state, transport rules, token requests, credentials and sessions stay in the engine. The protocol type is part of the trust key.
+  Every client implements `IdentityClient`: the authorization URL, the code exchange, the identity that signed in and revocation, so the login flow has one path for every protocol. PKCE, state, transport rules, token requests, credentials and sessions stay in the engine. The protocol type is part of the trust key.
 - The bridge refuses any protocol but `OpenIDConnect` from a custom integration, so only reviewed code runs while signing in.
 - `get_identity_provider(data, options)` is synchronous and receives the config entry data and options only, never `hass`, which makes I/O an obvious violation. The bridge calls it when an entry loads or changes, never while signing in, linking, validating tokens or revalidating sessions.
 - `validate_identity_provider` checks exact types, so a `str` subclass or an `int` passed as a `bool` is refused, and returns a copy with read-only mappings. It enforces:
@@ -59,7 +59,7 @@ The spec declares what an identity may be used for; the engine enforces it.
 
 ### Identity and account mapping
 
-- An OpenID Connect credential is keyed by the issuer, as the client's `canonical_issuer` names it, and `sub`. Per OIDC Core 5.7 a subject is only unique within an issuer, so binding both stops a repointed identity provider inheriting existing accounts.
+- An OpenID Connect credential is keyed by the client's issuer and `sub`. Per OIDC Core 5.7 a subject is only unique within an issuer, so binding both stops a repointed identity provider inheriting existing accounts.
 - The subject claim is not configurable: another signed claim may be reassignable, turning reassignment into account takeover.
 - Nothing else is an identifier. Matching by `preferred_username` was removed; 5.7 states it is neither unique nor stable, which made it a takeover vector.
 - A plain OAuth2 credential is keyed by the client's issuer and the subject `async_fetch_identity` returns. The lookup is only reached with the access token from the same exchange, but this is weaker than a signed ID token, which is why these identities can only be linked.

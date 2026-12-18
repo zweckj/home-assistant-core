@@ -98,6 +98,8 @@ class OpenIDConnect(ProtocolSpec):
             issuer=self.issuer,
             client_id=spec.client_id,
             client_secret=spec.client_secret,
+            scopes=self.scopes,
+            account_name_claim=self.account_name_claim,
             allow_insecure_transport=spec.allow_insecure_transport,
         )
 
