@@ -1,5 +1,6 @@
 """Test the WebAuthn auth provider."""
 
+from dataclasses import asdict
 from ipaddress import ip_address
 import time
 from unittest.mock import ANY, Mock, patch
@@ -7,7 +8,7 @@ from unittest.mock import ANY, Mock, patch
 import pytest
 from pytest_homeassistant.common import CLIENT_ID
 from webauthn.helpers.bytes_to_base64url import bytes_to_base64url
-from webauthn.helpers.structs import CredentialDeviceType
+from webauthn.helpers.exceptions import InvalidAuthenticationResponse
 
 from homeassistant.auth.models import AuthFlowContext, Credentials, User
 from homeassistant.auth.providers import webauthn
@@ -30,27 +31,6 @@ async def provider(hass: HomeAssistant) -> webauthn.WebAuthnProvider:
     return prv
 
 
-async def _store_passkey(
-    provider: webauthn.WebAuthnProvider,
-    user_id: str,
-    credential_id: str,
-    rp_id: str = "ha.example.com",
-) -> None:
-    """Register a passkey without running a ceremony."""
-    assert provider.data is not None
-    await provider.data.async_add_credential(
-        user_id,
-        webauthn.WebAuthnCredential(
-            credential_id=credential_id,
-            rp_id=rp_id,
-            credential_public_key="public-key",
-            sign_count=0,
-            credential_device_type=CredentialDeviceType.MULTI_DEVICE,
-            credential_backed_up=True,
-        ),
-    )
-
-
 async def _add_passkey(
     hass: HomeAssistant,
     provider: webauthn.WebAuthnProvider,
@@ -58,13 +38,26 @@ async def _add_passkey(
     credential_id: str,
     rp_id: str = "ha.example.com",
 ) -> Credentials:
-    """Register a passkey for the user and link the credentials backing it."""
-    await _store_passkey(provider, user.id, credential_id, rp_id)
+    """Link a passkey to the user without running a ceremony."""
     credentials = provider.async_create_credentials(
-        {"user_id": user.id, "credential_id": credential_id}
+        asdict(
+            webauthn.WebAuthnCredential(
+                credential_id=credential_id,
+                rp_id=rp_id,
+                credential_public_key=bytes_to_base64url(b"public-key"),
+                sign_count=0,
+            )
+        )
     )
     await hass.auth.async_link_user(user, credentials)
+    # Like a restart, so the provider learns the passkey from the auth store.
+    await provider.async_initialize()
     return credentials
+
+
+def _credential_ids(provider: webauthn.WebAuthnProvider, user: User) -> list[str]:
+    """Return the credential IDs of the user's passkeys."""
+    return [meta.credential_id for meta in provider.async_list_credentials_meta(user)]
 
 
 async def _linked_user(
@@ -85,16 +78,17 @@ def test_a_user_can_have_several_passkeys(
     assert provider.support_multiple_credentials is True
 
 
-@pytest.mark.usefixtures("hass")
-async def test_provider_is_hidden_until_a_passkey_exists(
-    provider: webauthn.WebAuthnProvider,
+async def test_provider_is_hidden_while_no_passkey_exists(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test the login screen does not offer a passkey nobody has."""
     assert provider.async_can_start_login(CONTEXT) is False
 
-    await _store_passkey(provider, "user-1", "credential-1")
-
+    _, [credentials] = await _linked_user(hass, provider, "credential-1")
     assert provider.async_can_start_login(CONTEXT) is True
+
+    await hass.auth.async_remove_credentials(credentials)
+    assert provider.async_can_start_login(CONTEXT) is False
 
 
 async def test_removing_credentials_revokes_only_passkey_sessions(
@@ -113,8 +107,7 @@ async def test_removing_credentials_revokes_only_passkey_sessions(
 
     assert hass.auth.async_get_refresh_token(passkey_token.id) is None
     assert hass.auth.async_get_refresh_token(unrelated.id) is unrelated
-    assert provider.data is not None
-    assert provider.data.list_credentials_meta(user.id) == []
+    assert _credential_ids(provider, user) == []
 
 
 async def test_deleting_a_passkey_revokes_only_its_sessions(
@@ -136,23 +129,20 @@ async def test_deleting_a_passkey_revokes_only_its_sessions(
     assert hass.auth.async_get_refresh_token(deleted_token.id) is None
     assert hass.auth.async_get_refresh_token(kept_token.id) is kept_token
     assert user.credentials == [kept]
-    assert provider.data is not None
-    assert [
-        meta.credential_id for meta in provider.data.list_credentials_meta(user.id)
-    ] == ["credential-2"]
+    assert _credential_ids(provider, user) == ["credential-2"]
 
 
-async def test_deleting_a_passkey_without_credentials(
+async def test_deleting_an_unknown_passkey(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
-    """Test a stored passkey nothing links to can be deleted."""
-    user = await hass.auth.async_create_user("Alice")
-    await _store_passkey(provider, user.id, "credential-1")
+    """Test only a passkey of the user can be deleted."""
+    user, _ = await _linked_user(hass, provider, "credential-1")
+    other, _ = await _linked_user(hass, provider, "credential-2")
 
-    await provider.async_delete_credential(user, "credential-1")
+    with pytest.raises(webauthn.CredentialNotFoundError):
+        await provider.async_delete_credential(user, "credential-2")
 
-    assert provider.data is not None
-    assert provider.data.list_credentials_meta(user.id) == []
+    assert _credential_ids(provider, other) == ["credential-2"]
 
 
 async def test_deleting_a_passkey_revokes_its_pending_logins(
@@ -170,23 +160,12 @@ async def test_deleting_a_passkey_revokes_its_pending_logins(
     assert revoked == [credentials]
 
 
-async def test_login_fails_when_the_passkey_is_deleted_during_verification(
+async def test_verify_authentication_updates_the_passkey(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
-    """Test a passkey deleted mid-ceremony cannot finish signing in."""
-    credential_id = bytes_to_base64url(b"credential-1")
-    user, _ = await _linked_user(hass, provider, credential_id)
-    assert provider.data is not None
-    parsed = Mock(id=credential_id, response=Mock(user_handle=user.id.encode()))
-
-    def delete_then_verify(**kwargs: object) -> Mock:
-        provider.data._data[user.id].pop(credential_id)  # type: ignore[union-attr]
-        return Mock(
-            credential_id=b"credential-1",
-            new_sign_count=1,
-            credential_device_type=CredentialDeviceType.MULTI_DEVICE,
-            credential_backed_up=True,
-        )
+    """Test a verified assertion returns the passkey and stores its sign count."""
+    user, [credentials] = await _linked_user(hass, provider, "credential-1")
+    parsed = Mock(id="credential-1", response=Mock(user_handle=user.id.encode()))
 
     with (
         patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY),
@@ -196,11 +175,103 @@ async def test_login_fails_when_the_passkey_is_deleted_during_verification(
         ),
         patch(
             f"{webauthn.__name__}.verify_authentication_response",
-            side_effect=delete_then_verify,
+            return_value=Mock(new_sign_count=7),
+        ) as verify,
+    ):
+        result = await provider.async_verify_authentication(
+            "assertion", b"challenge", ORIGIN
+        )
+
+    assert result is credentials
+    assert verify.call_args.kwargs["credential_public_key"] == b"public-key"
+    assert credentials.data["sign_count"] == 7
+    assert credentials.data["last_used_at"] >= credentials.data["created_at"]
+
+
+async def test_verify_authentication_rejects_a_failed_assertion(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a rejected assertion leaves the passkey's sign count alone."""
+    user, [credentials] = await _linked_user(hass, provider, "credential-1")
+    parsed = Mock(id="credential-1", response=Mock(user_handle=user.id.encode()))
+
+    with (
+        patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY),
+        patch(
+            f"{webauthn.__name__}.parse_authentication_credential_json",
+            return_value=parsed,
+        ),
+        patch(
+            f"{webauthn.__name__}.verify_authentication_response",
+            side_effect=InvalidAuthenticationResponse("bad signature"),
         ),
         pytest.raises(webauthn.InvalidAuthError),
     ):
         await provider.async_verify_authentication("assertion", b"challenge", ORIGIN)
+
+    assert credentials.data["sign_count"] == 0
+
+
+async def test_registration_forgets_the_passkey_when_linking_fails(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a passkey that could not be linked can be registered again."""
+    user = await hass.auth.async_create_user("Alice")
+    provider._pending_registration_challenges[user.id] = (
+        b"challenge",
+        time.time() + 60,
+    )
+
+    with (
+        patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY),
+        patch(
+            f"{webauthn.__name__}.verify_registration_response",
+            return_value=Mock(
+                credential_id=b"credential-1",
+                credential_public_key=b"public-key",
+                sign_count=0,
+            ),
+        ),
+        patch.object(hass.auth, "async_link_user", side_effect=ValueError),
+        pytest.raises(ValueError),
+    ):
+        await provider.async_verify_registration(user, {}, ORIGIN)
+
+    assert provider.async_can_start_login(CONTEXT) is False
+
+
+@pytest.mark.parametrize(
+    ("user_handle", "credential_id"),
+    [
+        pytest.param("owner", "credential-2", id="another-users-passkey"),
+        pytest.param("owner", "unknown", id="unknown-passkey"),
+        pytest.param("unknown-user", "credential-1", id="unknown-user"),
+    ],
+)
+async def test_verify_authentication_needs_the_users_own_passkey(
+    hass: HomeAssistant,
+    provider: webauthn.WebAuthnProvider,
+    user_handle: str,
+    credential_id: str,
+) -> None:
+    """Test the user handle and the credential ID have to name the same passkey."""
+    user, _ = await _linked_user(hass, provider, "credential-1")
+    await _linked_user(hass, provider, "credential-2")
+    handle = user.id if user_handle == "owner" else user_handle
+    parsed = Mock(id=credential_id, response=Mock(user_handle=handle.encode()))
+
+    with (
+        patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY),
+        patch(
+            f"{webauthn.__name__}.parse_authentication_credential_json",
+            return_value=parsed,
+        ),
+        patch(f"{webauthn.__name__}.verify_authentication_response") as verify,
+        pytest.raises(webauthn.InvalidAuthError),
+    ):
+        await provider.async_verify_authentication("assertion", b"challenge", ORIGIN)
+
+    verify.assert_not_called()
 
 
 async def test_last_passkey_guard_ignores_passkeys_for_unserved_relying_parties(
@@ -210,16 +281,13 @@ async def test_last_passkey_guard_ignores_passkeys_for_unserved_relying_parties(
     await async_process_ha_core_config(hass, {"external_url": ORIGIN})
     user, _ = await _linked_user(hass, provider, "live-key")
     await _add_passkey(hass, provider, user, "stale-key", rp_id="old.example.com")
-    assert provider.data is not None
 
     with pytest.raises(webauthn.LastLoginMethodError):
         await provider.async_delete_credential(user, "live-key")
 
     await provider.async_delete_credential(user, "stale-key")
 
-    assert [
-        meta.credential_id for meta in provider.data.list_credentials_meta(user.id)
-    ] == ["live-key"]
+    assert _credential_ids(provider, user) == ["live-key"]
 
 
 @pytest.mark.parametrize(
@@ -242,22 +310,6 @@ async def test_can_login_with_credentials_needs_a_usable_passkey(
 
     assert provider.async_can_login_with_credentials(credentials) is expected
     assert hass.auth.async_has_other_login_method(user) is expected
-
-
-async def test_credentials_of_a_deleted_passkey(
-    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
-) -> None:
-    """Test credentials whose passkey is gone can't sign in and can be removed."""
-    await async_process_ha_core_config(hass, {"external_url": ORIGIN})
-    user, [credentials] = await _linked_user(hass, provider, "credential-1")
-    assert provider.data is not None
-    await provider.data.async_delete_credential(user.id, "credential-1")
-
-    assert provider.async_can_login_with_credentials(credentials) is False
-
-    await hass.auth.async_remove_credentials(credentials)
-
-    assert user.credentials == []
 
 
 @pytest.mark.parametrize("context", [None, CONTEXT])
@@ -340,13 +392,11 @@ async def test_step_up_succeeds_with_the_users_passkey(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a valid passkey proof from the user clears the step up challenge."""
-    user, _ = await _linked_user(hass, provider, "credential-1")
+    user, [credentials] = await _linked_user(hass, provider, "credential-1")
     provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() + 60)
 
     with patch.object(
-        provider,
-        "async_verify_authentication",
-        return_value=webauthn.VerifiedPasskey(user.id, "credential-1"),
+        provider, "async_verify_authentication", return_value=credentials
     ) as verify:
         await provider.async_verify_step_up(
             user,
@@ -363,14 +413,11 @@ async def test_step_up_rejects_a_passkey_from_another_user(
 ) -> None:
     """Test a proof made with someone else's passkey does not count."""
     user, _ = await _linked_user(hass, provider, "credential-1")
+    _, [others] = await _linked_user(hass, provider, "credential-2")
     provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() + 60)
 
     with (
-        patch.object(
-            provider,
-            "async_verify_authentication",
-            return_value=webauthn.VerifiedPasskey("another-user", "credential-2"),
-        ),
+        patch.object(provider, "async_verify_authentication", return_value=others),
         pytest.raises(webauthn.InvalidStepUpError),
     ):
         await provider.async_verify_step_up(
@@ -443,7 +490,7 @@ async def test_login_flow_signs_in_against_the_browser_origin(
 
     Each passkey has its own credentials, so the session is tied to the one used.
     """
-    user, [_, credentials] = await _linked_user(
+    _, [_, credentials] = await _linked_user(
         hass, provider, "credential-1", "credential-2"
     )
 
@@ -457,9 +504,7 @@ async def test_login_flow_signs_in_against_the_browser_origin(
         assert result["description_placeholders"]["webauthn_options"]
 
         with patch.object(
-            provider,
-            "async_verify_authentication",
-            return_value=webauthn.VerifiedPasskey(user.id, "credential-2"),
+            provider, "async_verify_authentication", return_value=credentials
         ) as verify:
             result = await hass.auth.login_flow.async_configure(
                 result["flow_id"],
@@ -476,7 +521,7 @@ async def test_login_flow_rejects_an_expired_challenge(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a passkey login is refused once its challenge has timed out."""
-    user, _ = await _linked_user(hass, provider, "credential-1")
+    _, [credentials] = await _linked_user(hass, provider, "credential-1")
 
     with patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY):
         result = await hass.auth.login_flow.async_init(
@@ -486,9 +531,7 @@ async def test_login_flow_rejects_an_expired_challenge(
         flow._challenge_expires_at = time.time() - 1
 
         with patch.object(
-            provider,
-            "async_verify_authentication",
-            return_value=webauthn.VerifiedPasskey(user.id, "credential-1"),
+            provider, "async_verify_authentication", return_value=credentials
         ) as verify:
             result = await hass.auth.login_flow.async_configure(
                 result["flow_id"],

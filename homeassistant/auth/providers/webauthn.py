@@ -1,6 +1,5 @@
 """WebAuthn authentication provider for Home Assistant."""
 
-from asyncio import Lock
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
@@ -25,7 +24,6 @@ from webauthn.helpers.parse_authentication_credential_json import (
 )
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
-    CredentialDeviceType,
     PublicKeyCredentialCreationOptions,
     PublicKeyCredentialDescriptor,
     PublicKeyCredentialRequestOptions,
@@ -38,7 +36,6 @@ from homeassistant.const import CONF_ID
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_url
-from homeassistant.helpers.storage import Store
 from homeassistant.util.network import is_ip_address
 
 from ..auth_store import AuthStore
@@ -55,15 +52,11 @@ _LOGGER = logging.getLogger(__name__)
 
 WEBAUTHN_PROVIDER_TYPE: Final = "webauthn"
 
-STORAGE_VERSION: Final = 1
-STORAGE_KEY: Final = "auth_provider.webauthn"
-
 SIGN_IN_TIMEOUT_MS: Final = 60000
 REGISTER_TIMEOUT_MS: Final = 60000
 
 CONF_RP_NAME: Final = "rp_name"
 CONF_AUTHENTICATION_CREDENTIAL: Final = "authentication_credential"
-CONF_USER_ID: Final = "user_id"
 CONF_CREDENTIAL_ID: Final = "credential_id"
 
 DEFAULT_CREDENTIAL_NAME: Final = "Passkey"
@@ -92,13 +85,6 @@ class _RelyingParty(NamedTuple):
 
     id: str
     origin: str
-
-
-class VerifiedPasskey(NamedTuple):
-    """Passkey an assertion was verified with."""
-
-    user_id: str
-    credential_id: str
 
 
 @callback
@@ -158,16 +144,10 @@ class WebAuthnCredentialMeta:
 
 @dataclass(kw_only=True)
 class WebAuthnCredential(WebAuthnCredentialMeta):
-    """Class to hold WebAuthn registration data."""
+    """A passkey, as stored in the data of its credentials."""
 
     credential_public_key: str
     sign_count: int
-    credential_device_type: CredentialDeviceType
-    credential_backed_up: bool
-
-    def __post_init__(self) -> None:
-        """Restore the device type, which is stored as a plain string."""
-        self.credential_device_type = CredentialDeviceType(self.credential_device_type)
 
 
 class InvalidAuthError(HomeAssistantError):
@@ -186,132 +166,12 @@ class LastLoginMethodError(HomeAssistantError):
     """Raised when deleting a credential would lock the user out."""
 
 
-type DataType = dict[str, dict[str, WebAuthnCredential]]
-
-
-class WebAuthnDataStore:
-    """Class to hold WebAuthn related data."""
-
-    def __init__(self, hass: HomeAssistant) -> None:
-        """Initialize WebAuthn data."""
-        # Credentials round trip through JSON as plain dicts.
-        self._store = Store[dict[str, dict[str, dict[str, Any]]]](
-            hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True
-        )
-        self._data: DataType = {}
-
-    async def async_load(self) -> None:
-        """Load data from persistent storage."""
-        if (data := await self._store.async_load()) is None:
-            data = {}
-
-        self._data = {
-            user_id: {
-                credential_id: WebAuthnCredential(**credential)
-                for credential_id, credential in credentials.items()
-            }
-            for user_id, credentials in data.items()
-        }
-
-    async def _async_save(self) -> None:
-        """Write the credentials back to persistent storage."""
-        await self._store.async_save(
-            {
-                user_id: {
-                    credential_id: asdict(credential)
-                    for credential_id, credential in credentials.items()
-                }
-                for user_id, credentials in self._data.items()
-            }
-        )
-
-    async def async_add_credential(
-        self, user_id: str, credential: WebAuthnCredential
-    ) -> None:
-        """Store data to persistent storage."""
-
-        # A credential ID registered to any user must be rejected, and nothing
-        # awaits between the check and the insert, so registrations cannot race.
-        if any(
-            credential.credential_id in credentials
-            for credentials in self._data.values()
-        ):
-            raise CredentialAlreadyRegisteredError("Credential is already registered.")
-
-        user_creds = self._data.setdefault(user_id, {})
-        user_creds[credential.credential_id] = credential
-        await self._async_save()
-
-    async def async_delete_credential(self, user_id: str, credential_id: str) -> None:
-        """Delete credential from persistent storage."""
-        if self._data.get(user_id, {}).pop(credential_id, None) is None:
-            raise CredentialNotFoundError("Credential not found.")
-        await self._async_save()
-
-    async def async_rename_credential(
-        self, user_id: str, credential_id: str, new_name: str
-    ) -> None:
-        """Rename credential in persistent storage."""
-        if (credential := self._data.get(user_id, {}).get(credential_id)) is None:
-            raise CredentialNotFoundError("Credential not found.")
-        credential.name = new_name
-        await self._async_save()
-
-    async def async_update_user_registration(
-        self,
-        user_id: str,
-        credential_id: str,
-        new_sign_count: int,
-        credential_device_type: CredentialDeviceType,
-        credential_backed_up: bool,
-    ) -> None:
-        """Update credential data in after a successful authentication."""
-        if (registration := self._data.get(user_id, {}).get(credential_id)) is None:
-            raise CredentialNotFoundError("Credential not found.")
-        registration.sign_count = new_sign_count
-        registration.credential_device_type = credential_device_type
-        registration.credential_backed_up = credential_backed_up
-        registration.last_used_at = time()
-        await self._async_save()
-
-    @property
-    def has_credentials(self) -> bool:
-        """Return if anybody has registered a passkey."""
-        return any(self._data.values())
-
-    def get_registered_credentials(
-        self, user_id: str
-    ) -> list[PublicKeyCredentialDescriptor]:
-        """Retrieve allowed credentials for a user."""
-        return [
-            PublicKeyCredentialDescriptor(id=base64url_to_bytes(cred_id))
-            for cred_id in self._data.get(user_id, {})
-        ]
-
-    def get_credential(
-        self, user_id: str, credential_id: str
-    ) -> WebAuthnCredential | None:
-        """Retrieve data from persistent storage."""
-
-        return self._data.get(user_id, {}).get(credential_id)
-
-    def list_credentials_meta(self, user_id: str) -> list[WebAuthnCredentialMeta]:
-        """Retrieve the metadata of registered credentials for a user."""
-        return [
-            WebAuthnCredentialMeta(
-                credential_id=cred.credential_id,
-                name=cred.name,
-                rp_id=cred.rp_id,
-                created_at=cred.created_at,
-                last_used_at=cred.last_used_at,
-            )
-            for cred in self._data.get(user_id, {}).values()
-        ]
-
-
 @AUTH_PROVIDERS.register(WEBAUTHN_PROVIDER_TYPE)
 class WebAuthnProvider(AuthProvider):
-    """WebAuthn authentication provider for Home Assistant."""
+    """WebAuthn authentication provider for Home Assistant.
+
+    Every passkey is its own credentials, which store it in their data.
+    """
 
     DEFAULT_TITLE = "WebAuthn Provider"
 
@@ -320,11 +180,12 @@ class WebAuthnProvider(AuthProvider):
     ) -> None:
         """Initialize an auth provider."""
         super().__init__(hass, store, config)
-        self.data: WebAuthnDataStore | None = None
+        # The credential ID of every registered passkey, for the synchronous
+        # login check and to refuse a passkey registered twice.
+        self._credential_ids: set[str] = set()
         # Challenge and deadline of each user's pending ceremony.
         self._pending_registration_challenges: dict[str, tuple[bytes, float]] = {}
         self._pending_step_up_challenges: dict[str, tuple[bytes, float]] = {}
-        self._init_lock = Lock()
 
     @property
     @override
@@ -341,21 +202,10 @@ class WebAuthnProvider(AuthProvider):
     @override
     async def async_initialize(self) -> None:
         """Initialize the auth provider."""
-        async with self._init_lock:
-            if self.data is not None:
-                return
-
-            data = WebAuthnDataStore(self.hass)
-            await data.async_load()
-            self.data = data
-
-    async def _async_get_data(self) -> WebAuthnDataStore:
-        """Return the data store, loading it if needed."""
-        if self.data is None:
-            await self.async_initialize()
-            assert self.data is not None
-
-        return self.data
+        self._credential_ids = {
+            credentials.data[CONF_CREDENTIAL_ID]
+            for credentials in await self.async_credentials()
+        }
 
     @override
     async def async_login_flow(
@@ -368,30 +218,36 @@ class WebAuthnProvider(AuthProvider):
     @override
     def async_can_start_login(self, context: AuthFlowContext) -> bool:
         """Return if anybody has a passkey to sign in with."""
-        return self.data is not None and self.data.has_credentials
+        return bool(self._credential_ids)
 
     @callback
     @override
     def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
         """Return if the passkey is one this instance can still sign in with."""
-        if (
-            self.data is None
-            or (
-                registration := self.data.get_credential(
-                    credentials.data[CONF_USER_ID], credentials.data[CONF_CREDENTIAL_ID]
-                )
-            )
-            is None
-        ):
-            return False
-        return registration.rp_id in _async_served_relying_party_ids(self.hass)
+        return credentials.data["rp_id"] in _async_served_relying_party_ids(self.hass)
+
+    @callback
+    def _async_passkeys(self, user: User) -> list[Credentials]:
+        """Return the credentials of the user's passkeys."""
+        return [
+            credentials
+            for credentials in user.credentials
+            if credentials.auth_provider_type == self.type
+            and credentials.auth_provider_id == self.id
+        ]
+
+    @callback
+    def _async_passkey(self, user: User, credential_id: str) -> Credentials | None:
+        """Return the credentials of one of the user's passkeys."""
+        for credentials in self._async_passkeys(user):
+            if credentials.data[CONF_CREDENTIAL_ID] == credential_id:
+                return credentials
+        return None
 
     async def async_start_registration(
         self, user: User, origin: str
     ) -> PublicKeyCredentialCreationOptions:
         """Register a new WebAuthn credential."""
-
-        data = await self._async_get_data()
         relying_party = _async_relying_party(self.hass, origin)
 
         options = generate_registration_options(
@@ -400,7 +256,12 @@ class WebAuthnProvider(AuthProvider):
             # Returned as the user handle on login, identifying the account.
             user_id=user.id.encode(),
             user_name=user.name or user.id,
-            exclude_credentials=data.get_registered_credentials(user.id),
+            exclude_credentials=[
+                PublicKeyCredentialDescriptor(
+                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
+                )
+                for credentials in self._async_passkeys(user)
+            ],
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.REQUIRED,
                 user_verification=UserVerificationRequirement.REQUIRED,
@@ -445,9 +306,7 @@ class WebAuthnProvider(AuthProvider):
         except WebAuthnException as err:
             raise InvalidAuthError("Registration failed.") from err
 
-        data = await self._async_get_data()
-
-        web_authn_credential = WebAuthnCredential(
+        passkey = WebAuthnCredential(
             credential_id=bytes_to_base64url(verification.credential_id),
             name=name or DEFAULT_CREDENTIAL_NAME,
             rp_id=relying_party.id,
@@ -455,47 +314,25 @@ class WebAuthnProvider(AuthProvider):
                 verification.credential_public_key
             ),
             sign_count=verification.sign_count,
-            credential_device_type=verification.credential_device_type,
-            credential_backed_up=verification.credential_backed_up,
         )
 
-        await data.async_add_credential(user.id, web_authn_credential)
-        # Each passkey is its own login, so its sessions can be told apart.
-        await self.hass.auth.async_link_user(
-            user,
-            self.async_create_credentials(
-                {
-                    CONF_USER_ID: user.id,
-                    CONF_CREDENTIAL_ID: web_authn_credential.credential_id,
-                }
-            ),
-        )
-
-    @callback
-    def _async_passkey_credentials(
-        self, user: User, credential_id: str
-    ) -> Credentials | None:
-        """Return the credentials of one of the user's passkeys."""
-        for credentials in user.credentials:
-            if (
-                credentials.auth_provider_type == self.type
-                and credentials.auth_provider_id == self.id
-                and credentials.data[CONF_CREDENTIAL_ID] == credential_id
-            ):
-                return credentials
-
-        return None
+        # Claimed before linking awaits, so two registrations cannot race.
+        if passkey.credential_id in self._credential_ids:
+            raise CredentialAlreadyRegisteredError("Credential is already registered.")
+        self._credential_ids.add(passkey.credential_id)
+        try:
+            await self.hass.auth.async_link_user(
+                user, self.async_create_credentials(asdict(passkey))
+            )
+        except BaseException:
+            self._credential_ids.discard(passkey.credential_id)
+            raise
 
     @override
     async def async_will_remove_credentials(self, credentials: Credentials) -> None:
         """Drop the passkey and its sessions when its credentials are removed."""
         await self.hass.auth.async_remove_refresh_tokens_for_credentials(credentials)
-
-        data = await self._async_get_data()
-        with suppress(CredentialNotFoundError):
-            await data.async_delete_credential(
-                credentials.data[CONF_USER_ID], credentials.data[CONF_CREDENTIAL_ID]
-            )
+        self._credential_ids.discard(credentials.data[CONF_CREDENTIAL_ID])
 
     async def async_start_authentication(
         self, origin: str
@@ -512,7 +349,7 @@ class WebAuthnProvider(AuthProvider):
 
     async def async_verify_authentication(
         self, credential: str | dict[str, Any], challenge: bytes, origin: str
-    ) -> VerifiedPasskey:
+    ) -> Credentials:
         """Complete the authentication process and return the passkey used."""
 
         try:
@@ -528,12 +365,14 @@ class WebAuthnProvider(AuthProvider):
         except UnicodeDecodeError as err:
             raise InvalidAuthError("Invalid user handle.") from err
 
-        data = await self._async_get_data()
         relying_party = _async_relying_party(self.hass, origin)
 
-        registration = data.get_credential(user_id, parsed.id)
-        if registration is None:
+        # The user handle and the credential ID have to name the same passkey.
+        if (user := await self.hass.auth.async_get_user(user_id)) is None or (
+            credentials := self._async_passkey(user, parsed.id)
+        ) is None:
             raise InvalidAuthError("No registered credentials found for user.")
+        passkey = WebAuthnCredential(**credentials.data)
 
         try:
             response = verify_authentication_response(
@@ -541,28 +380,17 @@ class WebAuthnProvider(AuthProvider):
                 expected_challenge=challenge,
                 expected_rp_id=relying_party.id,
                 expected_origin=relying_party.origin,
-                credential_public_key=base64url_to_bytes(
-                    registration.credential_public_key
-                ),
-                credential_current_sign_count=registration.sign_count,
+                credential_public_key=base64url_to_bytes(passkey.credential_public_key),
+                credential_current_sign_count=passkey.sign_count,
                 require_user_verification=True,
             )
         except WebAuthnException as err:
             raise InvalidAuthError("Authentication failed.") from err
 
-        # Update the sign count and other info
-        try:
-            await data.async_update_user_registration(
-                user_id=user_id,
-                credential_id=bytes_to_base64url(response.credential_id),
-                new_sign_count=response.new_sign_count,
-                credential_device_type=response.credential_device_type,
-                credential_backed_up=response.credential_backed_up,
-            )
-        except CredentialNotFoundError as err:
-            # The passkey was deleted while its assertion was being verified.
-            raise InvalidAuthError("Passkey is no longer registered.") from err
-        return VerifiedPasskey(user_id, parsed.id)
+        passkey.sign_count = response.new_sign_count
+        passkey.last_used_at = time()
+        self.hass.auth.async_update_user_credentials_data(credentials, asdict(passkey))
+        return credentials
 
     @override
     async def async_start_step_up(
@@ -573,11 +401,15 @@ class WebAuthnProvider(AuthProvider):
         if origin is None:
             raise InvalidAuthError("No origin to run a WebAuthn ceremony for.")
 
-        data = await self._async_get_data()
         options = generate_authentication_options(
             rp_id=_async_relying_party(self.hass, origin).id,
             # The user is known here, so only their own passkeys are offered.
-            allow_credentials=data.get_registered_credentials(user.id),
+            allow_credentials=[
+                PublicKeyCredentialDescriptor(
+                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
+                )
+                for credentials in self._async_passkeys(user)
+            ],
             user_verification=UserVerificationRequirement.REQUIRED,
             timeout=SIGN_IN_TIMEOUT_MS,
         )
@@ -605,26 +437,20 @@ class WebAuthnProvider(AuthProvider):
             raise InvalidStepUpError("No credential to verify.")
 
         try:
-            passkey = await self.async_verify_authentication(
+            credentials = await self.async_verify_authentication(
                 credential, challenge[0], origin
             )
         except InvalidAuthError as err:
             raise InvalidStepUpError("Passkey step up failed.") from err
 
         # A passkey proves whoever holds it, so it has to be one of this user's.
-        if passkey.user_id != user.id:
+        if credentials not in self._async_passkeys(user):
             raise InvalidStepUpError("Passkey does not belong to this user.")
 
     async def async_delete_credential(self, user: User, credential_id: str) -> None:
         """Delete a registered credential."""
-        data = await self._async_get_data()
-
-        if (
-            credentials := self._async_passkey_credentials(user, credential_id)
-        ) is None:
-            # A passkey without credentials can't sign in, so nothing relies on it.
-            await data.async_delete_credential(user.id, credential_id)
-            return
+        if (credentials := self._async_passkey(user, credential_id)) is None:
+            raise CredentialNotFoundError("Credential not found.")
 
         # A passkey for a relying party this instance no longer serves can't sign
         # in, so it doesn't protect the account and can always go.
@@ -637,36 +463,33 @@ class WebAuthnProvider(AuthProvider):
 
         await self.hass.auth.async_remove_credentials(credentials)
 
-    async def async_list_credentials_meta(
-        self, user: User
-    ) -> list[WebAuthnCredentialMeta]:
+    @callback
+    def async_list_credentials_meta(self, user: User) -> list[WebAuthnCredentialMeta]:
         """List all registered credentials for a user."""
-        data = await self._async_get_data()
-        return data.list_credentials_meta(user.id)
+        return [
+            WebAuthnCredentialMeta(
+                credential_id=passkey.credential_id,
+                rp_id=passkey.rp_id,
+                name=passkey.name,
+                created_at=passkey.created_at,
+                last_used_at=passkey.last_used_at,
+            )
+            for passkey in (
+                WebAuthnCredential(**credentials.data)
+                for credentials in self._async_passkeys(user)
+            )
+        ]
 
-    async def async_rename_credential(
-        self,
-        user: User,
-        credential_id: str,
-        new_name: str,
+    @callback
+    def async_rename_credential(
+        self, user: User, credential_id: str, new_name: str
     ) -> None:
         """Rename a registered credential for a user."""
-        data = await self._async_get_data()
-        await data.async_rename_credential(user.id, credential_id, new_name)
-
-    @override
-    async def async_get_or_create_credentials(
-        self, flow_result: Mapping[str, str]
-    ) -> Credentials:
-        """Get credentials based on the flow result."""
-        credential_id = flow_result[CONF_CREDENTIAL_ID]
-
-        for credentials in await self.async_credentials():
-            if credentials.data[CONF_CREDENTIAL_ID] == credential_id:
-                return credentials
-
-        # Credentials are created when the passkey is registered.
-        raise InvalidAuthError("No credentials found for passkey.")
+        if (credentials := self._async_passkey(user, credential_id)) is None:
+            raise CredentialNotFoundError("Credential not found.")
+        self.hass.auth.async_update_user_credentials_data(
+            credentials, {**credentials.data, "name": new_name}
+        )
 
     @override
     async def async_user_meta_for_credentials(
@@ -700,15 +523,10 @@ class WebAuthnLoginFlow(LoginFlow[WebAuthnProvider]):
                 errors["base"] = "invalid_auth"
             else:
                 try:
-                    passkey = await self._auth_provider.async_verify_authentication(
+                    credentials = await self._auth_provider.async_verify_authentication(
                         user_input[CONF_AUTHENTICATION_CREDENTIAL],
                         self._challenge,
                         origin,
-                    )
-                    credentials = (
-                        await self._auth_provider.async_get_or_create_credentials(
-                            {CONF_CREDENTIAL_ID: passkey.credential_id}
-                        )
                     )
                 except InvalidAuthError as err:
                     _LOGGER.debug("Passkey login rejected: %s", err, exc_info=True)

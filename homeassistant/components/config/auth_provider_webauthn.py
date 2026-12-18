@@ -12,7 +12,6 @@ from homeassistant.auth.providers.webauthn import (
     CredentialNotFoundError,
     InvalidAuthError,
     LastLoginMethodError,
-    WebAuthnCredentialMeta,
     WebAuthnProvider,
     async_get_provider,
 )
@@ -52,8 +51,8 @@ def _async_provider(
         probatio.Required("type"): "config/auth_provider/webauthn/list",
     }
 )
-@websocket_api.async_response
-async def websocket_list(
+@callback
+def websocket_list(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -62,11 +61,13 @@ async def websocket_list(
     if (provider := _async_provider(hass, connection, msg)) is None:
         return
 
-    credentials: list[
-        WebAuthnCredentialMeta
-    ] = await provider.async_list_credentials_meta(connection.user)
-
-    connection.send_result(msg["id"], [asdict(cred) for cred in credentials])
+    connection.send_result(
+        msg["id"],
+        [
+            asdict(credential)
+            for credential in provider.async_list_credentials_meta(connection.user)
+        ],
+    )
 
 
 @websocket_api.websocket_command(
@@ -193,8 +194,8 @@ async def websocket_delete(
         probatio.Required("name"): str,
     },
 )
-@websocket_api.async_response
-async def websocket_rename(
+@callback
+def websocket_rename(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -204,7 +205,7 @@ async def websocket_rename(
         return
 
     try:
-        await provider.async_rename_credential(
+        provider.async_rename_credential(
             connection.user, msg["credential_id"], msg["name"]
         )
     except CredentialNotFoundError as err:
