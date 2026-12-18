@@ -482,22 +482,29 @@ async def test_delete_unknown_auth(
 async def test_change_password(
     hass: HomeAssistant,
     hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    hass_access_token: str,
     auth_provider: prov_ha.HassAuthProvider,
 ) -> None:
     """Test that change password succeeds with valid password."""
     client = await hass_ws_client(hass)
-    await client.send_json(
-        {
-            "id": 6,
-            "type": "config/auth_provider/homeassistant/change_password",
-            "current_password": "test-pass",
-            "new_password": "new-pass",
-        }
-    )
+    with patch.object(hass.auth, "async_end_step_ups") as end_step_ups:
+        await client.send_json(
+            {
+                "id": 6,
+                "type": "config/auth_provider/homeassistant/change_password",
+                "current_password": "test-pass",
+                "new_password": "new-pass",
+            }
+        )
+        result = await client.receive_json()
 
-    result = await client.receive_json()
     assert result["success"], result
     await auth_provider.async_validate_login("test-user", "new-pass")
+    # The old password must not count as a proof in the other sessions.
+    end_step_ups.assert_called_once_with(
+        hass_admin_user, hass.auth.async_validate_access_token(hass_access_token).id
+    )
 
 
 async def test_change_password_from_an_empty_password(
@@ -884,7 +891,7 @@ async def test_used_up_verification_attempts_block_change_password(
     )
 
     result = await client.receive_json()
-    assert result["error"]["code"] == "invalid_current_password"
+    assert result["error"]["code"] == "too_many_attempts"
     await auth_provider.async_validate_login("test-user", "test-pass")
 
 
@@ -923,9 +930,45 @@ async def test_admin_change_password_needs_a_step_up(
     await hass.auth.async_step_up(
         refresh_token.id, auth_provider, {"password": "owner-pass"}, None
     )
-    await client.send_json({"id": 7, **reset})
-    assert (await client.receive_json())["success"]
+    with patch.object(hass.auth, "async_end_step_ups") as end_step_ups:
+        await client.send_json({"id": 7, **reset})
+        assert (await client.receive_json())["success"]
     await auth_provider.async_validate_login("owner", "chosen-pass")
+    end_step_ups.assert_called_once_with(hass_owner_user, refresh_token.id)
+
+
+async def test_admin_change_username_needs_a_step_up(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    hass_owner_user: MockUser,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test an owner session can't rename a login without proving its user lately."""
+    await auth_provider.async_add_auth("owner", "owner-pass")
+    credentials = await auth_provider.async_get_or_create_credentials(
+        {"username": "owner"}
+    )
+    await hass.auth.async_link_user(hass_owner_user, credentials)
+    refresh_token = await hass.auth.async_create_refresh_token(
+        hass_owner_user, CLIENT_ID, credential=credentials
+    )
+    client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+    # Long enough after signing in that only a step up counts.
+    freezer.tick(STEP_UP_VALIDITY)
+
+    await client.send_json_auto_id(
+        {
+            "type": "config/auth_provider/homeassistant/admin_change_username",
+            "user_id": hass_owner_user.id,
+            "username": "renamed",
+        }
+    )
+    result = await client.receive_json()
+    assert result["error"]["code"] == "step_up_required"
+    await auth_provider.async_validate_login("owner", "owner-pass")
 
 
 async def test_create_needs_a_step_up(

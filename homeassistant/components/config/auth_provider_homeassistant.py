@@ -5,7 +5,11 @@ from typing import Any
 
 import probatio
 
-from homeassistant.auth.providers import InvalidStepUpError, homeassistant as auth_ha
+from homeassistant.auth.providers import (
+    InvalidStepUpError,
+    StepUpAttemptsExceededError,
+    homeassistant as auth_ha,
+)
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import Unauthorized
@@ -161,6 +165,9 @@ async def websocket_change_password(
         await hass.auth.async_verify_user(
             user, provider, {"password": msg["current_password"]}, None
         )
+    except StepUpAttemptsExceededError as err:
+        connection.send_error(msg["id"], "too_many_attempts", str(err))
+        return
     except InvalidStepUpError:
         connection.send_error(
             msg["id"], "invalid_current_password", "Invalid current password"
@@ -168,6 +175,7 @@ async def websocket_change_password(
         return
 
     await provider.async_change_password(username, msg["new_password"])
+    hass.auth.async_end_step_ups(user, connection.refresh_token_id)
 
     connection.send_result(msg["id"])
 
@@ -207,6 +215,7 @@ async def websocket_admin_change_password(
         return
 
     await provider.async_change_password(username, msg["password"])
+    hass.auth.async_end_step_ups(user, connection.refresh_token_id)
     connection.send_result(msg["id"])
 
 
@@ -220,6 +229,8 @@ async def websocket_admin_change_password(
     }
 )
 @websocket_api.require_admin
+# The username is half of what signs in with the password.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_admin_change_username(
     hass: HomeAssistant,
