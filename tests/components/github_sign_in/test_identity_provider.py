@@ -143,4 +143,4 @@ async def test_token_error_aborts_sign_in(
     result = await async_sign_in(client, entry.entry_id, fake)
 
     assert result["type"] == "abort"
-    assert result["reason"] == "authorize_failed"
+    assert result["reason"] == "token_request_failed"

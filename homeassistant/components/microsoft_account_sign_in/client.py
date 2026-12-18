@@ -30,4 +30,6 @@ class MicrosoftAccountOpenIDConnect(OpenIDConnect):
             client_id=spec.client_id,
             client_secret=spec.client_secret,
             discovery_url=DISCOVERY_URL,
+            scopes=self.scopes,
+            account_name_claim=self.account_name_claim,
         )

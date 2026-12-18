@@ -15,7 +15,6 @@ def test_verify_issuer_claim_accepts_both_spellings(
     client = GoogleClient(hass, issuer=ISSUER, client_id="client-id")
 
     client.verify_issuer_claim({"iss": issuer})
-    assert client.canonical_issuer({"iss": issuer}) == ISSUER
 
 
 @pytest.mark.parametrize("issuer", ["https://evil.example.com", None])

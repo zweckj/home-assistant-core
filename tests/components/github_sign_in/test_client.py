@@ -21,7 +21,7 @@ def client(hass: HomeAssistant) -> GitHubClient:
     client = GitHubOAuth2().create_client(
         hass, IdentityProvider(client_id="client-id", protocol=GitHubOAuth2())
     )
-    assert client.accepts_issuer(ISSUER)
+    assert client.issuer == ISSUER
     return client
 
 
