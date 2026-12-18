@@ -419,8 +419,20 @@ class AuthManager:
         return self.async_get_step_up_expiry(refresh_token_id) is not None
 
     @callback
-    def async_require_step_up(self, refresh_token_id: str | None, action: str) -> None:
-        """Raise if the session may not make the sensitive change named by action."""
+    def async_require_step_up(self, refresh_token_id: str | None) -> None:
+        """Raise if the session may not make sensitive changes right now."""
+        if not self.async_has_step_up(refresh_token_id):
+            raise StepUpRequired
+
+    @callback
+    def async_require_step_up_or_deprecate(
+        self, refresh_token_id: str | None, action: str
+    ) -> None:
+        """Raise like async_require_step_up, but only deprecate it for tokens.
+
+        For sensitive changes that long-lived access tokens and add-ons could
+        make before step-up existed, named by action.
+        """
         if self.async_has_step_up(refresh_token_id):
             return
         if (

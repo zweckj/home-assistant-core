@@ -2067,17 +2067,22 @@ async def test_require_step_up(
     refresh_token = await hass.auth.async_create_refresh_token(
         hass_admin_user, CLIENT_ID
     )
-    hass.auth.async_require_step_up(refresh_token.id, "test/command")
+    hass.auth.async_require_step_up(refresh_token.id)
+    hass.auth.async_require_step_up_or_deprecate(refresh_token.id, "test/command")
 
     freezer.tick(auth.STEP_UP_VALIDITY)
 
     with pytest.raises(StepUpRequired):
-        hass.auth.async_require_step_up(refresh_token.id, "test/command")
+        hass.auth.async_require_step_up(refresh_token.id)
     with pytest.raises(StepUpRequired):
-        hass.auth.async_require_step_up(None, "test/command")
+        hass.auth.async_require_step_up_or_deprecate(refresh_token.id, "test/command")
+    with pytest.raises(StepUpRequired):
+        hass.auth.async_require_step_up(None)
+    with pytest.raises(StepUpRequired):
+        hass.auth.async_require_step_up_or_deprecate(None, "test/command")
 
 
-@pytest.mark.parametrize(
+TOKENS_THAT_CANNOT_STEP_UP = (
     ("system_generated", "token_type", "client_name", "name"),
     [
         pytest.param(
@@ -2092,6 +2097,37 @@ async def test_require_step_up(
         ),
     ],
 )
+
+
+@pytest.mark.parametrize(*TOKENS_THAT_CANNOT_STEP_UP)
+async def test_require_step_up_refuses_tokens(
+    hass: HomeAssistant,
+    issue_registry: ir.IssueRegistry,
+    system_generated: bool,
+    token_type: str,
+    client_name: str | None,
+    name: str,
+) -> None:
+    """Test tokens that can't step up are refused, without a repair issue."""
+    user = MockUser(name="Supervisor", system_generated=system_generated).add_to_hass(
+        hass
+    )
+    refresh_token = await hass.auth.async_create_refresh_token(
+        user, client_name=client_name, token_type=token_type
+    )
+
+    with pytest.raises(StepUpRequired):
+        hass.auth.async_require_step_up(refresh_token.id)
+
+    assert (
+        issue_registry.async_get_issue(
+            "auth", f"deprecated_token_step_up_{refresh_token.id}"
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(*TOKENS_THAT_CANNOT_STEP_UP)
 async def test_require_step_up_is_deprecated_for_tokens(
     hass: HomeAssistant,
     issue_registry: ir.IssueRegistry,
@@ -2100,7 +2136,7 @@ async def test_require_step_up_is_deprecated_for_tokens(
     client_name: str | None,
     name: str,
 ) -> None:
-    """Test tokens that can't step up still pass, raising a repair issue."""
+    """Test tokens that can't step up pass where it is deprecated, with an issue."""
     user = MockUser(name="Supervisor", system_generated=system_generated).add_to_hass(
         hass
     )
@@ -2108,7 +2144,7 @@ async def test_require_step_up_is_deprecated_for_tokens(
         user, client_name=client_name, token_type=token_type
     )
 
-    hass.auth.async_require_step_up(refresh_token.id, "test/command")
+    hass.auth.async_require_step_up_or_deprecate(refresh_token.id, "test/command")
 
     issue = issue_registry.async_get_issue(
         "auth", f"deprecated_token_step_up_{refresh_token.id}"
