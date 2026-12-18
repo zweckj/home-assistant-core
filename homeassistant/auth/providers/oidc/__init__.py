@@ -477,6 +477,9 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(
                 reason=self.context.get("login_callback_error", "no_url_available")
             )
+        if not self.context.get("login_callback_private"):
+            _LOGGER.error("Refusing a sign-in through %s, use HTTPS", redirect_uri)
+            return self.async_abort(reason="insecure_transport")
         # Captured together, before any await, so the finish step can tell
         # whether the identity provider was reconfigured in between.
         self._attempt = attempt = _Attempt(

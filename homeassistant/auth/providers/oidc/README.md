@@ -108,7 +108,7 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 ### Login flow
 
 - Authorization code flow with PKCE `S256`, with or without a client secret.
-- The `auth` component picks the redirect URI and passes it in the flow context as `login_callback_url`: the URL the sign-in started through, only if it is one of the redirect URIs shown at setup and HTTPS unless the request is internal. Otherwise it passes `login_callback_error` and the flow aborts with that reason. The engine reads no request and knows no component route.
+- The `auth` component picks the redirect URI and passes it in the flow context as `login_callback_url`: the URL the sign-in started through, only if it is one of the redirect URIs shown at setup. Otherwise it passes `login_callback_error` and the flow aborts with that reason. `login_callback_private` says if the URI is HTTPS or the request is internal; the engine refuses anything else, as plain HTTP from outside would expose the tokens. The engine reads no request and knows no component route.
 - The browser leaves Home Assistant and returns to `/auth/login_callback`, the shared callback the `auth` component registers for any login flow with an external step. The callback validates state, flow existence, browser, IP and the relying client's redirect URI, then redirects to `/auth/authorize?flow_id=...&auth_callback=1` for a final frontend post.
 - `EXTERNAL_STEP` may only move to another external step or to `EXTERNAL_STEP_DONE`; aborting raises `ValueError`. So `async_step_authorize` records failures and `async_step_finish` reports them.
 - `EXTERNAL_STEP_DONE` needs a second `async_configure` call to reach `CREATE_ENTRY`; that is the final frontend post.

@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Mapping
 import logging
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from homeassistant.auth.models import User
 from homeassistant.auth.providers.oidc import (
@@ -55,6 +55,13 @@ def async_identity_providers_enabled(hass: HomeAssistant) -> bool:
 LOGIN_CALLBACK_PATH = "/auth/login_callback"
 
 
+class LoginCallback(NamedTuple):
+    """The redirect URI of a sign-in and if it keeps the tokens private."""
+
+    url: str
+    private: bool
+
+
 class LoginCallbackError(Exception):
     """Raised when a sign-in can't come back to the URL it started through."""
 
@@ -89,20 +96,17 @@ def async_get_redirect_uris(hass: HomeAssistant) -> list[str]:
 
 
 @callback
-def async_get_login_callback_url(hass: HomeAssistant) -> str:
+def async_get_login_callback(hass: HomeAssistant) -> LoginCallback:
     """Return the redirect URI for a sign-in through the current request."""
     try:
         url = get_url(hass, require_current_request=True)
     except NoURLAvailableError as err:
         raise LoginCallbackError("no_url_available") from err
-    if not url.startswith("https://") and not is_internal_request(hass):
-        _LOGGER.error("Refusing a sign-in through %s, it would expose the tokens", url)
-        raise LoginCallbackError("insecure_transport")
     # Only the URIs shown at setup are registered at the identity provider.
     if (uri := f"{url}{LOGIN_CALLBACK_PATH}") not in async_get_redirect_uris(hass):
         _LOGGER.error("Refusing a sign-in through %s, it is not a redirect URI", url)
         raise LoginCallbackError("unregistered_url")
-    return uri
+    return LoginCallback(uri, url.startswith("https://") or is_internal_request(hass))
 
 
 def _invalid_issue_id(entry_id: str) -> str:

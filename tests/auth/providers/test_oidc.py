@@ -856,6 +856,7 @@ async def test_login_flow(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -920,6 +921,7 @@ async def test_login_flow_aborts_when_configuration_changes(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -970,6 +972,7 @@ async def test_login_flow_does_not_commit_after_configuration_changes(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -1024,6 +1027,7 @@ async def test_login_flow_aborts_on_provider_error(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -1049,6 +1053,7 @@ async def test_login_flow_revokes_refresh_token_after_abort(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
     client = provider.child.async_client()
@@ -1085,6 +1090,7 @@ async def test_login_flow_refuses_an_unlinked_identity(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -1122,6 +1128,7 @@ async def test_login_flow_issues_credentials_for_linking(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
             "link_user": True,
         },
     )
@@ -1169,6 +1176,7 @@ async def _complete_login(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
 
@@ -1440,16 +1448,19 @@ async def test_security_relevant_settings_clear_sessions(
     ("context", "reason"),
     [
         ({}, "no_url_available"),
-        ({"login_callback_error": "insecure_transport"}, "insecure_transport"),
         ({"login_callback_error": "unregistered_url"}, "unregistered_url"),
+        (
+            {"login_callback_url": "http://ha.example.com/auth/login_callback"},
+            "insecure_transport",
+        ),
     ],
-    ids=["no-url", "insecure-transport", "unregistered-url"],
+    ids=["no-url", "unregistered-url", "insecure-transport"],
 )
 @pytest.mark.usefixtures("provider")
 async def test_login_needs_a_callback_url(
-    manager: auth.AuthManager, context: dict[str, str], reason: str
+    manager: auth.AuthManager, context: dict[str, Any], reason: str
 ) -> None:
-    """Test a login aborts with the reason the auth component found."""
+    """Test a login aborts without a redirect URI that keeps the tokens private."""
     result = await manager.login_flow.async_init(
         (PROVIDER_TYPE, IDP_ID),
         context={
@@ -1707,6 +1718,7 @@ async def test_remove_identity_provider_suspends_and_reports_locked_users(
             "ip_address": ip_address("127.0.0.1"),
             "redirect_uri": "https://ha.example.com/",
             "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
         },
     )
     removed = await provider.root.async_remove_identity_provider(IDP_ID)
@@ -1883,7 +1895,10 @@ async def test_child_flow_provider_unavailable(
     """Test unavailable provider aborts the authorize step."""
     client = provider.child.async_client()
     flow = oidc_auth.OidcLoginFlow(provider.child)
-    flow.context = {"login_callback_url": LOGIN_CALLBACK_URL}
+    flow.context = {
+        "login_callback_url": LOGIN_CALLBACK_URL,
+        "login_callback_private": True,
+    }
     with patch.object(
         client, "async_metadata", AsyncMock(side_effect=OidcError("down"))
     ):

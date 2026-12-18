@@ -37,8 +37,10 @@ class AuthFlowContext(FlowContext, total=False):
     browser_token: str
     link_user_id: str
     origin: str | None
-    # Where an external sign-in step returns to, or why it can't.
+    # Where an external sign-in step returns to and if that is over HTTPS or
+    # an internal request, or why it can't return.
     login_callback_url: str
+    login_callback_private: bool
     login_callback_error: str
 
 

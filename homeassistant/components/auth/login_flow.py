@@ -117,7 +117,7 @@ from . import indieauth
 from .identity_providers import (
     LOGIN_CALLBACK_PATH,
     LoginCallbackError,
-    async_get_login_callback_url,
+    async_get_login_callback,
 )
 
 if TYPE_CHECKING:
@@ -505,11 +505,12 @@ class LoginFlowIndexView(LoginFlowBaseView):
             flow_context["code_challenge_method"] = code_challenge_method
         if handler[0] == OIDC_PROVIDER_TYPE:
             try:
-                flow_context["login_callback_url"] = async_get_login_callback_url(
-                    request.app[KEY_HASS]
-                )
+                login_callback = async_get_login_callback(request.app[KEY_HASS])
             except LoginCallbackError as err:
                 flow_context["login_callback_error"] = err.reason
+            else:
+                flow_context["login_callback_url"] = login_callback.url
+                flow_context["login_callback_private"] = login_callback.private
 
         try:
             result = await self._flow_mgr.async_init(

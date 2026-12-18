@@ -1563,6 +1563,7 @@ async def test_oidc_callback_rejects_changed_ip(
             "ip_address": ip_address("1.2.3.4"),
             "redirect_uri": CLIENT_REDIRECT_URI,
             "login_callback_url": f"https://ha.example.com{LOGIN_CALLBACK_PATH}",
+            "login_callback_private": True,
         },
     )
 
