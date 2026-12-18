@@ -2762,8 +2762,10 @@ async def test_expiry_is_not_delayed_by_a_slow_identity_provider(
         await release_refresh.wait()
         return oidc_auth.TokenResponse(access_token="at2")
 
-    with patch.object(
-        provider.child.async_client(), "async_refresh_token", side_effect=hang
+    client = provider.child.async_client()
+    with (
+        patch.object(client, "async_refresh_token", side_effect=hang),
+        patch.object(client, "async_revoke_token") as revoke_token,
     ):
         stuck = asyncio.create_task(
             provider.root._async_revalidate_sessions(dt_util.utcnow())
@@ -2772,12 +2774,45 @@ async def test_expiry_is_not_delayed_by_a_slow_identity_provider(
 
         # The next tick arrives while the previous pass is still waiting.
         await provider.root._async_revalidate_sessions(dt_util.utcnow())
+        await asyncio.sleep(0)
 
         assert expired.id not in provider.root.data.sessions
         assert manager.async_get_refresh_token(refresh_token.id) is None
+        # An ended session is revoked at the identity provider too.
+        revoke_token.assert_awaited_once_with("rt")
 
         release_refresh.set()
         await stuck
+
+
+async def test_a_refused_refresh_is_revoked_at_the_identity_provider(
+    manager: auth.AuthManager, provider: OidcProvider
+) -> None:
+    """Test a session the identity provider refuses ends and its token is revoked."""
+    user = await _non_owner_user(manager)
+    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
+    await manager.async_link_user(user, credentials)
+    await provider.child.async_record_session(
+        credential_id=credentials.id,
+        claims={"sub": SUBJECT},
+        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+    )
+    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    client = provider.child.async_client()
+
+    with (
+        patch.object(
+            client,
+            "async_refresh_token",
+            side_effect=oidc_auth.OidcInvalidGrantError("revoked"),
+        ),
+        patch.object(client, "async_revoke_token") as revoke_token,
+    ):
+        await provider.root._async_revalidate_sessions(dt_util.utcnow())
+        await asyncio.sleep(0)
+
+    assert credentials.id not in provider.root.data.sessions
+    revoke_token.assert_awaited_once_with("rt")
 
 
 async def test_revalidation_does_not_overwrite_a_newer_login(
@@ -4028,6 +4063,30 @@ async def test_sign_in_aborts_with_the_reason_of_the_client(
 
     assert result["reason"] == "missing_subject"
     assert keep_refresh_token is False
+
+
+async def test_finish_refuses_a_response_from_another_issuer(
+    provider: OidcProvider,
+) -> None:
+    """Test the code is not sent anywhere when another issuer sent it back."""
+    flow = oidc_auth.OidcLoginFlow(provider.child)
+    flow._attempt = oidc_auth._Attempt(
+        redirect_uri=REDIRECT_URI,
+        generation=provider.child.generation,
+        client=(client := AsyncMock()),
+    )
+    client.async_verify_authorization_issuer.side_effect = OidcError("other issuer")
+    await flow.async_step_authorize(
+        {"code": "code", "iss": "https://other-idp.example.com"}
+    )
+
+    result = await flow.async_step_finish()
+
+    assert result["reason"] == "authorize_failed"
+    client.async_verify_authorization_issuer.assert_awaited_once_with(
+        "https://other-idp.example.com"
+    )
+    client.async_exchange_code.assert_not_called()
 
 
 async def test_root_remaining_lifecycle_branches(
