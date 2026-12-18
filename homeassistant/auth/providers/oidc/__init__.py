@@ -1,8 +1,9 @@
 """OpenID Connect identity provider engine."""
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 import logging
 import secrets
 from typing import Any, override
@@ -136,7 +137,7 @@ class OidcAuthProvider(AuthProvider):
         super().__init__(*args, **kwargs)
         self.data: OidcStore | None = None
         self._init_lock = asyncio.Lock()
-        self._config_lock = asyncio.Lock()
+        self.config_lock = asyncio.Lock()
         self._children: dict[str, OidcIdentityProvider] = {}
 
     @property
@@ -177,11 +178,6 @@ class OidcAuthProvider(AuthProvider):
             for record in data.records.values():
                 self._async_child_for_record(record)
 
-    @property
-    def config_lock(self) -> asyncio.Lock:
-        """Return the provider configuration lock."""
-        return self._config_lock
-
     async def async_get_data(self) -> OidcStore:
         """Return the data store, loading it if needed."""
         if self.data is None:
@@ -211,7 +207,7 @@ class OidcAuthProvider(AuthProvider):
         key = trust_key(validated)
         data = await self.async_get_data()
 
-        async with self._config_lock:
+        async with self.config_lock:
             child = self._children.get(idp_id)
             # Activating again would abort the logins in flight for nothing.
             if (
@@ -250,7 +246,7 @@ class OidcAuthProvider(AuthProvider):
         """Remove an identity provider and its credentials."""
         data = await self.async_get_data()
         removed_users: list[User] = []
-        async with self._config_lock:
+        async with self.config_lock:
             # Suspending first makes logins still in flight abort.
             child = self._children.get(idp_id)
             if child is not None:
@@ -294,7 +290,7 @@ class OidcIdentityProvider(AuthProvider):
         self._title: str | None = None
         self._spec: IdentityProvider | None = None
         self._client: OidcClient | None = None
-        self._generation = 0
+        self.generation = 0
         self._pending_credentials: WeakValueDictionary[tuple[str, str], Credentials] = (
             WeakValueDictionary()
         )
@@ -303,11 +299,6 @@ class OidcIdentityProvider(AuthProvider):
     def active(self) -> bool:
         """Return if the child has a runtime spec and can start logins."""
         return self._spec is not None
-
-    @property
-    def generation(self) -> int:
-        """Return the configuration generation."""
-        return self._generation
 
     @property
     def spec(self) -> IdentityProvider:
@@ -342,7 +333,7 @@ class OidcIdentityProvider(AuthProvider):
         self._title = title
         self._spec = spec
         self._client = client
-        self._generation += 1
+        self.generation += 1
         self._pending_credentials.clear()
 
     @callback
@@ -350,7 +341,7 @@ class OidcIdentityProvider(AuthProvider):
         """Make the child dormant."""
         self._spec = None
         self._client = None
-        self._generation += 1
+        self.generation += 1
         self._pending_credentials.clear()
 
     @callback
@@ -375,11 +366,10 @@ class OidcIdentityProvider(AuthProvider):
             raise OidcError("The identity provider is dormant")
         return self._client
 
-    @asynccontextmanager
-    async def async_config_guard(self, generation: int) -> AsyncIterator[bool]:
-        """Guard side effects against concurrent provider reconfiguration."""
-        async with self.root.config_lock:
-            yield self.active and self.generation == generation
+    @callback
+    def async_is_current(self, generation: int) -> bool:
+        """Return if the configuration a flow started with is still active."""
+        return self.active and self.generation == generation
 
     @override
     async def async_login_flow(self, context: AuthFlowContext | None) -> OidcLoginFlow:
@@ -447,6 +437,16 @@ class OidcRootLoginFlow(LoginFlow[OidcAuthProvider]):
         return self.async_abort(reason="not_configured")
 
 
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    """What a login started with, for the finish step to use and check."""
+
+    redirect_uri: str
+    generation: int
+    client: OidcClient
+    protocol: OpenIDConnect
+
+
 class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
     """Handler for child identity provider login flows.
 
@@ -459,12 +459,9 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         super().__init__(auth_provider)
         self._code_verifier = generate_code_verifier()
         self._nonce = secrets.token_urlsafe(32)
-        self._redirect_uri: str | None = None
+        self._attempt: _Attempt | None = None
         self._code: str | None = None
         self._error: str | None = None
-        self._generation: int | None = None
-        self._client: OidcClient | None = None
-        self._protocol: OpenIDConnect | None = None
 
     @override
     async def async_step_init(
@@ -480,13 +477,15 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(
                 reason=self.context.get("login_callback_error", "no_url_available")
             )
-        self._redirect_uri = redirect_uri
-
         # Captured together, before any await, so the finish step can tell
         # whether the identity provider was reconfigured in between.
-        self._generation = provider.generation
-        self._client = client = provider.async_client()
-        self._protocol = protocol = provider.spec.protocol
+        self._attempt = attempt = _Attempt(
+            redirect_uri=redirect_uri,
+            generation=provider.generation,
+            client=provider.async_client(),
+            protocol=provider.spec.protocol,
+        )
+        client = attempt.client
         state = self._auth_manager.login_flow.async_encode_external_state(self.flow_id)
         try:
             metadata = await client.async_metadata()
@@ -495,11 +494,11 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(reason="provider_unavailable")
         url = client.async_authorize_url(
             metadata,
-            redirect_uri=self._redirect_uri,
+            redirect_uri=redirect_uri,
             state=state,
             nonce=self._nonce,
             code_verifier=self._code_verifier,
-            scopes=list(protocol.scopes),
+            scopes=list(attempt.protocol.scopes),
         )
         return self.async_external_step(step_id="authorize", url=url)
 
@@ -519,26 +518,18 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if self._error is not None:
             _LOGGER.debug("Identity provider returned error %s", self._error)
             return self.async_abort(reason="authorize_rejected")
-        if self._code is None or self._redirect_uri is None:
+        if self._code is None or (attempt := self._attempt) is None:
             return self.async_abort(reason="authorize_failed")
 
         provider = self._auth_provider
-        client = self._client
-        protocol = self._protocol
-        generation = self._generation
-        if (
-            client is None
-            or protocol is None
-            or generation is None
-            or not provider.active
-            or provider.generation != generation
-        ):
+        if not provider.async_is_current(attempt.generation):
             return self.async_abort(reason="configuration_changed")
+        client = attempt.client
 
         try:
             tokens = await client.async_exchange_code(
                 code=self._code,
-                redirect_uri=self._redirect_uri,
+                redirect_uri=attempt.redirect_uri,
                 code_verifier=self._code_verifier,
             )
         except OidcError as err:
@@ -562,9 +553,10 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
                 _LOGGER.error("ID token has no subject claim")
                 return self.async_abort(reason="missing_subject")
 
-            async with provider.async_config_guard(generation) as config_is_current:
-                if not config_is_current:
+            async with provider.root.config_lock:
+                if not provider.async_is_current(attempt.generation):
                     return self.async_abort(reason="configuration_changed")
+                protocol = attempt.protocol
                 account_name = (
                     _claim_as_str(claims.get(protocol.account_name_claim))
                     if protocol.account_name_claim

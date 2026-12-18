@@ -1921,10 +1921,12 @@ async def test_finish_oidc_abort_branches(
     """Test OIDC finish abort branches."""
     flow = oidc_auth.OidcLoginFlow(provider.child)
     flow._code = "code"
-    flow._redirect_uri = REDIRECT_URI
-    flow._client = client = AsyncMock()
-    flow._protocol = provider.child.spec.protocol
-    flow._generation = provider.child.generation
+    flow._attempt = oidc_auth._Attempt(
+        redirect_uri=REDIRECT_URI,
+        generation=provider.child.generation,
+        client=(client := AsyncMock()),
+        protocol=provider.child.spec.protocol,
+    )
     if isinstance(exchange_result, OidcError):
         client.async_exchange_code.side_effect = exchange_result
     else:
