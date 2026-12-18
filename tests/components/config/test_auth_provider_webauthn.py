@@ -60,9 +60,9 @@ async def webauthn_account(hass: HomeAssistant) -> tuple[WebAuthnProvider, User]
 def stepped_up() -> Generator[MagicMock]:
     """Treat every session as having just proved its user again."""
     with patch(
-        "homeassistant.auth.AuthManager.async_consume_step_up", return_value=True
-    ) as consume_step_up:
-        yield consume_step_up
+        "homeassistant.auth.AuthManager.async_has_step_up", return_value=True
+    ) as has_step_up:
+        yield has_step_up
 
 
 @pytest.fixture
