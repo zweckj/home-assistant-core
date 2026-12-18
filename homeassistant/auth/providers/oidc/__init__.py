@@ -109,16 +109,6 @@ def _claim_as_list(value: Any) -> list[str]:
     return []
 
 
-def _username_from(spec: OpenIDConnect, claims: Mapping[str, Any]) -> str | None:
-    """Return the username a set of claims maps to."""
-    return claim_as_str(claims.get(spec.username_claim))
-
-
-def _display_name_from(spec: OpenIDConnect, claims: Mapping[str, Any]) -> str | None:
-    """Return the display name a set of claims maps to."""
-    return claim_as_str(claims.get(spec.display_name_claim))
-
-
 def _grants_admin(spec: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
     """Return if the group memberships grant administrator access."""
     return bool(spec.admin_group) and spec.admin_group in _claim_as_list(
@@ -712,19 +702,6 @@ class OidcIdentityProvider(AuthProvider):
                 "The identity provider has to confirm this session again"
             )
 
-    async def async_record_session(
-        self,
-        *,
-        credential_id: str,
-        claims: Mapping[str, Any],
-        tokens: TokenResponse,
-    ) -> str | None:
-        """Store the identity provider session backing a credential."""
-        async with self.session_lock:
-            return await self._async_record_session(
-                credential_id=credential_id, claims=claims, tokens=tokens
-            )
-
     async def _async_record_session(
         self,
         *,
@@ -790,8 +767,8 @@ class OidcIdentityProvider(AuthProvider):
             self._unclaimed[credentials.id] = _Unclaimed(
                 credentials=credentials,
                 deadline=time.time() + UNCLAIMED_SESSION_TIMEOUT.total_seconds(),
-                name=_display_name_from(protocol, profile_claims)
-                or _username_from(protocol, profile_claims),
+                name=claim_as_str(profile_claims.get(protocol.display_name_claim))
+                or claim_as_str(profile_claims.get(protocol.username_claim)),
             )
         return replaced
 

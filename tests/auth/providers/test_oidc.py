@@ -135,6 +135,31 @@ class OidcProvider:
     child: oidc_auth.OidcIdentityProvider
 
 
+async def seed_session(
+    provider: OidcProvider,
+    credentials: auth_models.Credentials,
+    *,
+    subject: str = SUBJECT,
+    refresh_token: str | None = None,
+    is_admin: bool = False,
+    due: bool = False,
+) -> OidcSession:
+    """Store the session a login leaves behind, optionally due for a refresh."""
+    session = OidcSession(
+        credential_id=credentials.id,
+        idp_id=IDP_ID,
+        subject=subject,
+        refresh_token=refresh_token,
+        is_admin=is_admin,
+    )
+    session.mark_validated(DEFAULT_REVALIDATE_INTERVAL)
+    if due:
+        session.refresh_after = time.time() - 1
+    (await provider.root.async_get_data()).async_set_session(session)
+    provider.root.async_schedule_revalidation()
+    return session
+
+
 @pytest.fixture
 def mock_idp(aioclient_mock: AiohttpClientMocker) -> AiohttpClientMocker:
     """Mock the discovery document and key set of the identity provider."""
@@ -1070,11 +1095,7 @@ async def test_login_flow_revokes_replaced_refresh_token(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="replaced-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="replaced-rt")
     result = await _start_login(manager)
     with patch.object(OidcClient, "async_revoke_token") as revoke_token:
         result = await _complete_login(manager, mock_idp, result)
@@ -1717,11 +1738,7 @@ async def test_refresh_token_rejected_after_deadline(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    session = await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -1729,7 +1746,7 @@ async def test_refresh_token_rejected_after_deadline(
     # Still inside the window, so a new access token is handed out.
     assert manager.async_create_access_token(refresh_token)
 
-    provider.root.data.sessions[credentials.id].revalidate_after = time.time() - 1
+    session.revalidate_after = time.time() - 1
 
     with pytest.raises(auth.InvalidAuthError):
         manager.async_create_access_token(refresh_token)
@@ -1760,16 +1777,12 @@ async def test_refresh_token_rejected_when_provider_is_unconfigured(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    session = await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
     provider.root.async_suspend_identity_provider(IDP_ID)
-    provider.root.data.sessions[credentials.id].revalidate_after = time.time() - 1
+    session.revalidate_after = time.time() - 1
 
     with pytest.raises(auth.InvalidAuthError):
         manager.async_create_access_token(refresh_token)
@@ -1791,16 +1804,10 @@ async def test_revalidation_ends_expired_session_without_refresh_token(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    session = await seed_session(provider, credentials, due=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
-    session = provider.root.data.sessions[credentials.id]
-    session.refresh_after = time.time() - 2
     session.revalidate_after = time.time() - 1
 
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=2))
@@ -1819,11 +1826,7 @@ async def test_long_lived_access_token_skips_revalidation(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    session = await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user,
         client_name="Some script",
@@ -1832,7 +1835,7 @@ async def test_long_lived_access_token_skips_revalidation(
         credential=credentials,
     )
 
-    provider.root.data.sessions[credentials.id].revalidate_after = time.time() - 1
+    session.revalidate_after = time.time() - 1
 
     assert manager.async_create_access_token(refresh_token)
 
@@ -1845,13 +1848,7 @@ async def test_revalidation_extends_the_session(
 ) -> None:
     """Test a silent refresh keeps the user signed in without interaction."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
-    session = provider.root.data.sessions[credentials.id]
-    session.refresh_after = time.time() - 1
+    session = await seed_session(provider, credentials, refresh_token="rt", due=True)
     deadline = session.revalidate_after
 
     mock_idp.post(
@@ -1876,13 +1873,7 @@ async def test_revalidation_rejects_id_token_for_another_subject(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
-    session = provider.root.data.sessions[credentials.id]
-    session.refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -1917,13 +1908,9 @@ async def test_revalidation_keeps_rotated_token_when_id_token_fails(
 ) -> None:
     """Test token rotation survives a refreshed ID token that fails to verify."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
+    session = await seed_session(
+        provider, credentials, refresh_token="old-rt", due=True
     )
-    session = provider.root.data.sessions[credentials.id]
-    session.refresh_after = time.time() - 1
     deadline = session.revalidate_after
     client = provider.child.async_client()
 
@@ -1950,12 +1937,7 @@ async def test_revalidation_cannot_remove_a_new_login_session(
 ) -> None:
     """Test an old invalid grant cannot remove a concurrently renewed session."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
-    )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="old-rt", due=True)
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
 
@@ -1972,12 +1954,10 @@ async def test_revalidation_cannot_remove_a_new_login_session(
         )
         await refresh_started.wait()
         renewed = asyncio.create_task(
-            provider.child.async_record_session(
-                credential_id=credentials.id,
-                claims={"sub": SUBJECT},
-                tokens=oidc_auth.TokenResponse(
-                    access_token="at2", refresh_token="new-rt"
-                ),
+            provider.child.async_complete_login(
+                credentials,
+                {"sub": SUBJECT},
+                oidc_auth.TokenResponse(access_token="at2", refresh_token="new-rt"),
             )
         )
         await asyncio.sleep(0)
@@ -1997,12 +1977,7 @@ async def test_revalidation_cannot_restore_removed_credentials(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
-    )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="old-rt", due=True)
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
 
@@ -2114,12 +2089,9 @@ async def test_revalidation_leaves_the_groups_alone(
 ) -> None:
     """Test a background refresh does not restate the group membership."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": ["home_assistant_admin"]},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+    await seed_session(
+        provider, credentials, refresh_token="rt", is_admin=True, due=True
     )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
 
     mock_idp.post(
         TOKEN_URL,
@@ -2143,7 +2115,6 @@ async def _linked_admin(
     manager: auth.AuthManager,
     provider: OidcProvider,
     *,
-    groups: list[str],
     extra_group_ids: list[str] | None = None,
 ) -> tuple[auth_models.User, auth_models.Credentials]:
     """Return a user whose administrator rights came from the provider."""
@@ -2153,12 +2124,9 @@ async def _linked_admin(
     await manager.async_update_user(
         user, group_ids=[GROUP_ID_ADMIN, *(extra_group_ids or [])]
     )
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": groups},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+    await seed_session(
+        provider, credentials, refresh_token="rt", is_admin=True, due=True
     )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
     return user, credentials
 
 
@@ -2187,9 +2155,7 @@ async def test_revalidation_withdraws_admin_the_provider_took_away(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test losing the admin group is applied without a new interactive login."""
-    user, credentials = await _linked_admin(
-        manager, provider, groups=["home_assistant_admin"]
-    )
+    user, credentials = await _linked_admin(manager, provider)
     _refresh_with_groups(mock_idp, groups=[])
 
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2209,7 +2175,6 @@ async def test_revalidation_keeps_unrelated_groups_when_withdrawing_admin(
     user, _ = await _linked_admin(
         manager,
         provider,
-        groups=["home_assistant_admin"],
         extra_group_ids=[GROUP_ID_READ_ONLY],
     )
     _refresh_with_groups(mock_idp, groups=[])
@@ -2232,12 +2197,7 @@ async def test_revalidation_grants_admin_the_provider_added(
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
     await manager.async_update_user(user, group_ids=[GROUP_ID_USER])
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": []},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     _refresh_with_groups(mock_idp, groups=["home_assistant_admin"])
 
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2254,7 +2214,7 @@ async def test_revalidation_never_demotes_the_owner(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test the owner keeps their rights when the provider withdraws them."""
-    user, _ = await _linked_admin(manager, provider, groups=["home_assistant_admin"])
+    user, _ = await _linked_admin(manager, provider)
     user.is_owner = True
     _refresh_with_groups(mock_idp, groups=[])
 
@@ -2274,13 +2234,8 @@ async def test_revalidation_keeps_admin_the_provider_never_granted(
     user = await _non_owner_user(manager)
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": []},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     await manager.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
     _refresh_with_groups(mock_idp, groups=[])
 
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2296,9 +2251,7 @@ async def test_revalidation_without_group_claims_leaves_admin_alone(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test an ID token that omits the groups says nothing about entitlement."""
-    user, credentials = await _linked_admin(
-        manager, provider, groups=["home_assistant_admin"]
-    )
+    user, credentials = await _linked_admin(manager, provider)
     _refresh_with_groups(mock_idp)
 
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2318,15 +2271,10 @@ async def test_revalidation_signs_out_revoked_users(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
 
     mock_idp.post(TOKEN_URL, status=400, json={"error": "invalid_grant"})
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2347,15 +2295,12 @@ async def test_revalidation_removes_provider_admin_grant(
     user = await manager.async_create_user("Alice", group_ids=[GROUP_ID_READ_ONLY])
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": ["home_assistant_admin"]},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+    await seed_session(
+        provider, credentials, refresh_token="rt", is_admin=True, due=True
     )
     await manager.async_update_user(
         user, group_ids=[GROUP_ID_ADMIN, GROUP_ID_READ_ONLY]
     )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
 
     mock_idp.post(TOKEN_URL, status=400, json={"error": "invalid_grant"})
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2375,15 +2320,10 @@ async def test_revalidation_keeps_session_on_transient_error(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
 
     mock_idp.post(TOKEN_URL, status=503, json={})
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
@@ -2413,16 +2353,10 @@ async def test_revalidation_ends_a_session_past_its_deadline(
     user = await _non_owner_user(manager)
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    session = await seed_session(provider, credentials, refresh_token="rt", due=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
-    session = provider.root.data.sessions[credentials.id]
-    session.refresh_after = time.time() - 1
     session.revalidate_after = time.time() - 1
 
     mock_idp.post(TOKEN_URL, status=status, json=body)
@@ -2440,25 +2374,18 @@ async def test_expiry_is_not_delayed_by_a_slow_identity_provider(
 ) -> None:
     """Test one stuck refresh cannot hold up another session's deadline."""
     slow = provider.child.async_create_credentials({"subject": "slow-user"})
-    await provider.child.async_record_session(
-        credential_id=slow.id,
-        claims={"sub": "slow-user"},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
+    await seed_session(
+        provider, slow, subject="slow-user", refresh_token="rt", due=True
     )
-    provider.root.data.sessions[slow.id].refresh_after = time.time() - 1
 
     user = await _non_owner_user(manager)
     expired = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, expired)
-    await provider.child.async_record_session(
-        credential_id=expired.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    session = await seed_session(provider, expired, refresh_token="rt")
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=expired
     )
-    provider.root.data.sessions[expired.id].revalidate_after = time.time() - 1
+    session.revalidate_after = time.time() - 1
 
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
@@ -2498,12 +2425,7 @@ async def test_a_refused_refresh_is_revoked_at_the_identity_provider(
     user = await _non_owner_user(manager)
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="rt", due=True)
     client = provider.child.async_client()
 
     with (
@@ -2526,12 +2448,7 @@ async def test_revalidation_does_not_overwrite_a_newer_login(
 ) -> None:
     """Test a slow refresh cannot undo a login that finished while it ran."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
-    )
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
+    await seed_session(provider, credentials, refresh_token="old-rt", due=True)
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
 
@@ -2548,12 +2465,10 @@ async def test_revalidation_does_not_overwrite_a_newer_login(
         )
         await refresh_started.wait()
         renewed = asyncio.create_task(
-            provider.child.async_record_session(
-                credential_id=credentials.id,
-                claims={"sub": SUBJECT},
-                tokens=oidc_auth.TokenResponse(
-                    access_token="at3", refresh_token="new-rt"
-                ),
+            provider.child.async_complete_login(
+                credentials,
+                {"sub": SUBJECT},
+                oidc_auth.TokenResponse(access_token="at3", refresh_token="new-rt"),
             )
         )
         await asyncio.sleep(0)
@@ -2573,11 +2488,7 @@ async def test_removing_credentials_drops_the_session(
     user = await _non_owner_user(manager)
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
 
     await manager.async_remove_user(user)
 
@@ -2594,11 +2505,7 @@ async def test_removing_credentials_cannot_race_with_login_commit(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="old-rt")
     revoke_started = asyncio.Event()
     release_revoke = asyncio.Event()
 
@@ -2636,11 +2543,7 @@ async def test_deleting_the_config_clears_sessions(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -2662,11 +2565,7 @@ async def test_reconfiguring_clears_existing_sessions(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -2701,11 +2600,7 @@ async def test_editing_settings_keeps_existing_sessions(
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
     await manager.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT, "groups": ["home_assistant_admin"]},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt", is_admin=True)
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -2740,11 +2635,7 @@ async def test_security_relevant_settings_clear_sessions(
 ) -> None:
     """Test sessions do not survive a change to who issued or authorized them."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
 
     await provider.root.async_register_identity_provider(
         IDP_ID,
@@ -2823,11 +2714,7 @@ async def test_changing_transport_security_ends_sessions(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
     refresh_token = await manager.async_create_refresh_token(
         user, "https://ha.example.com/", credential=credentials
     )
@@ -2975,11 +2862,7 @@ async def test_store_survives_a_restart(
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
     hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
     await hass.async_block_till_done()
 
@@ -3002,11 +2885,7 @@ async def test_manager_initializes_oidc_and_prunes_orphan_session(
 ) -> None:
     """Test restart loads OIDC config and drops sessions without credentials."""
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    await seed_session(provider, credentials)
     hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
     await hass.async_block_till_done()
 
@@ -3182,11 +3061,7 @@ async def test_dormant_children_after_restart_validate_existing_tokens(
         {"issuer": ISSUER, "subject": "provision"}
     )
     await manager.async_link_user(user, provision_credentials)
-    await provider.child.async_record_session(
-        credential_id=provision_credentials.id,
-        claims={"sub": "provision"},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    session = await seed_session(provider, provision_credentials, subject="provision")
     provision_token = await manager.async_create_refresh_token(
         user, "client2", credential=provision_credentials
     )
@@ -3195,9 +3070,7 @@ async def test_dormant_children_after_restart_validate_existing_tokens(
     child = link_root.async_get_child_provider(IDP_ID)
     assert isinstance(child, oidc_auth.OidcIdentityProvider)
     child.async_validate_refresh_token(provision_token)
-    provider.root.data.sessions[provision_credentials.id].revalidate_after = (
-        time.time() - 1
-    )
+    session.revalidate_after = time.time() - 1
     with pytest.raises(auth.InvalidAuthError):
         child.async_validate_refresh_token(provision_token)
 
@@ -3272,11 +3145,7 @@ async def test_remove_identity_provider_suspends_revokes_and_reports_locked_user
         (locked_credentials, "locked", "locked-rt"),
         (kept_credentials, "kept", "kept-rt"),
     ):
-        await provider.child.async_record_session(
-            credential_id=credentials.id,
-            claims={"sub": subject},
-            tokens=oidc_auth.TokenResponse(access_token="at", refresh_token=token),
-        )
+        await seed_session(provider, credentials, subject=subject, refresh_token=token)
 
     flow = await _start_login(manager)
     removed = await provider.root.async_remove_identity_provider(IDP_ID)
@@ -3302,11 +3171,7 @@ async def test_trust_key_change_revokes_with_old_client(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="old-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="old-rt")
     old_client = provider.child.async_client()
     old_client.async_revoke_token = AsyncMock()  # type: ignore[method-assign]
 
@@ -3340,11 +3205,7 @@ async def test_suspend_then_end_sessions_still_revokes(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="suspended-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="suspended-rt")
 
     provider.root.async_suspend_identity_provider(IDP_ID)
     await provider.root.async_end_identity_provider_sessions(IDP_ID)
@@ -3371,11 +3232,7 @@ async def test_suspend_then_remove_still_revokes(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="remove-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="remove-rt")
 
     provider.root.async_suspend_identity_provider(IDP_ID)
     await provider.root.async_remove_identity_provider(IDP_ID)
@@ -3397,11 +3254,7 @@ async def test_dormant_restart_end_sessions_cannot_revoke(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="rt")
     hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
     await hass.async_block_till_done()
     store = auth_store.AuthStore(hass)
@@ -3446,11 +3299,7 @@ async def test_reactivation_replaces_revocation_client(
         {"issuer": new_issuer, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="new-rt"),
-    )
+    await seed_session(provider, credentials, refresh_token="new-rt")
 
     provider.root.async_suspend_identity_provider(IDP_ID)
     await provider.root.async_end_identity_provider_sessions(IDP_ID)
@@ -4139,11 +3988,7 @@ async def test_provision_first_refresh_token_use_rejected_while_suspended(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user, "client", credential=credentials
     )
@@ -4163,11 +4008,7 @@ async def test_active_child_accepts_first_refresh_token_use(
         {"issuer": ISSUER, "subject": SUBJECT}
     )
     await manager.async_link_user(user, credentials)
-    await provider.child.async_record_session(
-        credential_id=credentials.id,
-        claims={"sub": SUBJECT},
-        tokens=oidc_auth.TokenResponse(access_token="at"),
-    )
+    await seed_session(provider, credentials)
     refresh_token = await manager.async_create_refresh_token(
         user, "client", credential=credentials
     )
