@@ -4,6 +4,7 @@ from typing import Any, cast
 
 import probatio
 
+from homeassistant.auth import LastLoginMethodError
 from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.oidc import (
     OidcAuthProvider,
@@ -181,5 +182,13 @@ async def websocket_unlink(
         return
 
     with connection.async_defer_auth_close():
-        await hass.auth.async_remove_credentials(credential)
+        try:
+            await hass.auth.async_remove_credentials(credential)
+        except LastLoginMethodError:
+            connection.send_error(
+                msg["id"],
+                "no_other_login",
+                "Add another login method before removing the identity provider login",
+            )
+            return
         connection.send_result(msg["id"])

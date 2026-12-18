@@ -7,11 +7,11 @@ import probatio
 from webauthn.helpers.options_to_json_dict import options_to_json_dict
 from webauthn.helpers.structs import PublicKeyCredentialCreationOptions
 
+from homeassistant.auth import LastLoginMethodError
 from homeassistant.auth.providers.webauthn import (
     CredentialAlreadyRegisteredError,
     CredentialNotFoundError,
     InvalidAuthError,
-    LastLoginMethodError,
     WebAuthnProvider,
     async_get_provider,
 )
