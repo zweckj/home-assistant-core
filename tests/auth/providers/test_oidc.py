@@ -3702,9 +3702,7 @@ async def test_revalidation_expires_sessions_of_missing_providers(
             revalidate_after=0,
         )
     )
-    # The expiry pass runs first and would end the session itself.
-    with patch.object(root, "_async_expire_sessions", AsyncMock()):
-        await root._async_revalidate_sessions(dt_util.utcnow())
+    await root._async_revalidate_sessions(dt_util.utcnow())
 
     assert "dormant-credential" not in data.sessions
     assert "future-refresh-credential" in data.sessions

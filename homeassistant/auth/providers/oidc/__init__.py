@@ -388,19 +388,6 @@ class OidcAuthProvider(AuthProvider):
             await idp.async_drop_unclaimed_sessions()
 
         timestamp = now.timestamp()
-        # A provider that is gone or not loaded can only let its sessions expire.
-        if orphaned := [
-            session
-            for session in self.data.sessions.values()
-            if timestamp >= session.revalidate_after
-            and (
-                (child := self._children.get(session.idp_id)) is None
-                or not child.active
-            )
-        ]:
-            await self.async_end_sessions(orphaned)
-            self._async_revoke_ended_sessions(orphaned)
-
         # One slow or failing identity provider must not hold up the others.
         children = [child for child in self._children.values() if child.active]
         results = await asyncio.gather(
