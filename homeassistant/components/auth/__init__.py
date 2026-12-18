@@ -756,7 +756,9 @@ async def websocket_start_step_up(
 
     connection.send_result(
         msg["id"],
-        await provider.async_start_step_up(connection.user, AuthFlowContext()),
+        await provider.async_start_step_up(
+            connection.user, AuthFlowContext(origin=connection.origin)
+        ),
     )
 
 
@@ -778,7 +780,10 @@ async def websocket_step_up(
 
     try:
         await hass.auth.async_step_up(
-            connection.refresh_token_id, provider, msg["data"], AuthFlowContext()
+            connection.refresh_token_id,
+            provider,
+            msg["data"],
+            AuthFlowContext(origin=connection.origin),
         )
     except StepUpAttemptsExceededError as err:
         connection.send_error(msg["id"], "too_many_attempts", str(err))

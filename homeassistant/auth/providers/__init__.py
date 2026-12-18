@@ -89,6 +89,11 @@ class AuthProvider:
         """Return whether the provider can re-verify an already signed in user."""
         return False
 
+    @property
+    def support_multiple_credentials(self) -> bool:
+        """Return whether a user can have several credentials of this provider."""
+        return False
+
     async def async_credentials(self) -> list[Credentials]:
         """Return all credentials of this provider."""
         users = await self.store.async_get_users()
@@ -103,7 +108,7 @@ class AuthProvider:
         ]
 
     @callback
-    def async_create_credentials(self, data: dict[str, str]) -> Credentials:
+    def async_create_credentials(self, data: dict[str, Any]) -> Credentials:
         """Create credentials."""
         return Credentials(
             auth_provider_type=self.type, auth_provider_id=self.id, data=data
