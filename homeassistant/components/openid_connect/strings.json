@@ -16,16 +16,16 @@
     "step": {
       "reconfigure": {
         "data": {
-          "allow_insecure_transport": "Allow insecure transport",
-          "client_id": "Client ID",
-          "client_secret": "Client secret"
+          "allow_insecure_transport": "[%key:component::openid_connect::config::step::user::data::allow_insecure_transport%]",
+          "client_id": "[%key:component::openid_connect::config::step::user::data::client_id%]",
+          "client_secret": "[%key:component::openid_connect::config::step::user::data::client_secret%]"
         },
         "data_description": {
-          "allow_insecure_transport": "Allow HTTP issuer and endpoint URLs for lab setups.",
-          "client_id": "OAuth2 client ID from the identity provider.",
-          "client_secret": "OAuth2 client secret from the identity provider. Leave empty for a public client using PKCE only."
+          "allow_insecure_transport": "[%key:component::openid_connect::config::step::user::data_description::allow_insecure_transport%]",
+          "client_id": "[%key:component::openid_connect::config::step::user::data_description::client_id%]",
+          "client_secret": "[%key:component::openid_connect::config::step::user::data_description::client_secret%]"
         },
-        "description": "Update the client credentials for `{issuer}`. The issuer cannot be changed because it identifies the linked accounts. Changing the client ID breaks linked accounts if the identity provider issues pairwise subject identifiers."
+        "description": "Update the client credentials for `{issuer}`. The issuer cannot be changed because it identifies the linked accounts. Changing the client ID breaks linked accounts if the identity provider issues pairwise subject identifiers.\n\nThe redirect URIs registered with the identity provider must include:\n\n{redirect_uris}"
       },
       "user": {
         "data": {
@@ -47,9 +47,9 @@
   "options": {
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
-      "invalid_config": "The identity provider configuration is not valid.",
-      "invalid_discovery": "The identity provider returned an invalid OpenID Connect configuration.",
-      "invalid_scopes": "Scopes must include `openid`.",
+      "invalid_config": "[%key:component::openid_connect::config::error::invalid_config%]",
+      "invalid_discovery": "[%key:component::openid_connect::config::error::invalid_discovery%]",
+      "invalid_scopes": "[%key:component::openid_connect::config::error::invalid_scopes%]",
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "step": {

@@ -7,14 +7,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.components.auth import IdentityProviderError, ProviderMetadata
-from homeassistant.components.openid_connect.const import (
+from homeassistant.components.auth import (
     CONF_ACCOUNTS,
     CONF_ADMIN_GROUP,
+    CONF_REVALIDATE_INTERVAL,
+    IdentityProviderError,
+    ProviderMetadata,
+)
+from homeassistant.components.openid_connect.const import (
     CONF_ALLOW_INSECURE_TRANSPORT,
     CONF_DISPLAY_NAME_CLAIM,
     CONF_ISSUER,
-    CONF_REVALIDATE_INTERVAL,
     CONF_SCOPES,
     DOMAIN,
 )
@@ -400,7 +403,11 @@ async def test_reconfigure_success(
 
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
-    assert result["description_placeholders"] == {CONF_ISSUER: ISSUER}
+    assert result["description_placeholders"] == {
+        CONF_ISSUER: ISSUER,
+        "redirect_uris": "- `https://example.com/auth/login_callback`\n"
+        "- `http://10.10.10.10:8123/auth/login_callback`",
+    }
     assert not _field_default_is_set(result["data_schema"], CONF_CLIENT_SECRET)
 
     result = await hass.config_entries.flow.async_configure(

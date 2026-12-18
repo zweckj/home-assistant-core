@@ -7,7 +7,9 @@ from urllib.parse import urlsplit
 import probatio
 
 from homeassistant.components.auth import (
-    AccountPolicy,
+    ACCOUNT_OPTIONS,
+    CLIENT_ID_SELECTOR,
+    CLIENT_SECRET_SELECTOR,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
@@ -16,12 +18,6 @@ from homeassistant.components.auth import (
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
-    NumberSelector,
-    NumberSelectorConfig,
-    NumberSelectorMode,
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -29,37 +25,22 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_ACCOUNT_NAME_CLAIM,
-    CONF_ACCOUNTS,
-    CONF_ADMIN_GROUP,
     CONF_ALLOW_INSECURE_TRANSPORT,
     CONF_DISPLAY_NAME_CLAIM,
     CONF_ISSUER,
-    CONF_REVALIDATE_INTERVAL,
     CONF_SCOPES,
     CONF_USERNAME_CLAIM,
     DEFAULT_ACCOUNT_NAME_CLAIM,
-    DEFAULT_ACCOUNTS,
     DEFAULT_DISPLAY_NAME_CLAIM,
-    DEFAULT_REVALIDATE_INTERVAL,
     DEFAULT_SCOPES,
     DEFAULT_USERNAME_CLAIM,
     DOMAIN,
 )
 from .identity_provider import get_identity_provider
 
-_CLIENT_SECRET_SELECTOR = TextSelector(
-    TextSelectorConfig(type=TextSelectorType.PASSWORD)
-)
-
 OPTIONS_SCHEMA = probatio.Schema(
     {
-        probatio.Required(CONF_ACCOUNTS, default=DEFAULT_ACCOUNTS): SelectSelector(
-            SelectSelectorConfig(
-                options=[policy.value for policy in AccountPolicy],
-                mode=SelectSelectorMode.DROPDOWN,
-                translation_key="accounts",
-            )
-        ),
+        **ACCOUNT_OPTIONS,
         probatio.Required(CONF_SCOPES, default=DEFAULT_SCOPES): str,
         probatio.Required(
             CONF_ACCOUNT_NAME_CLAIM, default=DEFAULT_ACCOUNT_NAME_CLAIM
@@ -68,17 +49,6 @@ OPTIONS_SCHEMA = probatio.Schema(
         probatio.Required(
             CONF_DISPLAY_NAME_CLAIM, default=DEFAULT_DISPLAY_NAME_CLAIM
         ): str,
-        probatio.Optional(CONF_ADMIN_GROUP): str,
-        probatio.Required(
-            CONF_REVALIDATE_INTERVAL, default=DEFAULT_REVALIDATE_INTERVAL
-        ): NumberSelector(
-            NumberSelectorConfig(
-                min=5,
-                max=43200,
-                mode=NumberSelectorMode.BOX,
-                unit_of_measurement="min",
-            )
-        ),
     }
 )
 
@@ -106,8 +76,9 @@ def _data_schema(*, issuer: bool, advanced: bool) -> probatio.Schema:
         schema[probatio.Required(CONF_ISSUER)] = TextSelector(
             TextSelectorConfig(type=TextSelectorType.URL)
         )
-    schema[probatio.Required(CONF_CLIENT_ID)] = str
-    schema[probatio.Optional(CONF_CLIENT_SECRET)] = _CLIENT_SECRET_SELECTOR
+    schema[probatio.Required(CONF_CLIENT_ID)] = CLIENT_ID_SELECTOR
+    # Optional, as a public client uses PKCE only.
+    schema[probatio.Optional(CONF_CLIENT_SECRET)] = CLIENT_SECRET_SELECTOR
     if advanced:
         schema[probatio.Optional(CONF_ALLOW_INSECURE_TRANSPORT, default=False)] = bool
     return probatio.Schema(schema)

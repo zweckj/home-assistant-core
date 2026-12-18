@@ -2,7 +2,6 @@
 
 from dataclasses import asdict, dataclass
 import logging
-import math
 import time
 from typing import Any
 
@@ -48,15 +47,8 @@ class OidcSession:
         self.refresh_after = now + revalidate_interval * REVALIDATE_REFRESH_RATIO
 
 
-def _finite(value: float) -> float:
-    """Reject a timestamp that could never be reached or compared."""
-    if not math.isfinite(value):
-        raise probatio.Invalid("must be a finite number")
-    return value
-
-
 _OPTIONAL_STR = probatio.Any(str, None)
-_TIMESTAMP = probatio.All(probatio.Any(int, float), _finite)
+_TIMESTAMP = probatio.Any(int, float)
 
 # Keys written by a newer version are dropped rather than rejected.
 _STORAGE_SCHEMA = probatio.Schema(
@@ -173,13 +165,9 @@ class OidcStore:
 
     @callback
     def async_remove_record(self, idp_id: str) -> None:
-        """Drop an identity provider registry record and its sessions."""
-        if self.records.pop(idp_id, None) is None:
-            return
-        for credential_id, session in list(self.sessions.items()):
-            if session.idp_id == idp_id:
-                self.sessions.pop(credential_id)
-        self.async_schedule_save()
+        """Drop an identity provider registry record; its sessions ended before."""
+        if self.records.pop(idp_id, None) is not None:
+            self.async_schedule_save()
 
     @callback
     def async_set_session(self, session: OidcSession) -> None:

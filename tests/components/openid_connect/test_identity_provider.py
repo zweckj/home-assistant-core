@@ -11,14 +11,16 @@ from syrupy.assertion import SnapshotAssertion
 
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.auth.providers.oidc.spec import validate_identity_provider
-from homeassistant.components.openid_connect.const import (
-    CONF_ACCOUNT_NAME_CLAIM,
+from homeassistant.components.auth import (
     CONF_ACCOUNTS,
     CONF_ADMIN_GROUP,
+    CONF_REVALIDATE_INTERVAL,
+)
+from homeassistant.components.openid_connect.const import (
+    CONF_ACCOUNT_NAME_CLAIM,
     CONF_ALLOW_INSECURE_TRANSPORT,
     CONF_DISPLAY_NAME_CLAIM,
     CONF_ISSUER,
-    CONF_REVALIDATE_INTERVAL,
     CONF_SCOPES,
     CONF_USERNAME_CLAIM,
     DOMAIN,
