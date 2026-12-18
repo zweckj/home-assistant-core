@@ -115,7 +115,7 @@ This applies to `PROVISION`. Credentials are only checked during login, which yi
 
 - Each session carries a `revalidate_after` deadline. A worker pass runs every minute and refreshes silently once a session is halfway there, leaving retry margin even at the five-minute minimum.
 - That deadline is enforced locally, before any network work. A provider that is unreachable, or that keeps failing, cannot hold a session open past it.
-- Success pushes the deadline out. An ID token in the refresh response is verified and must describe the same subject and pass the claim rules; otherwise the session ends at once.
+- Success pushes the deadline out. An ID token in the refresh response is verified with the session's subject as the expected subject (OIDC Core 12.2): another subject ends the session at once, while an ID token that fails verification for another reason leaves the session to its deadline.
 - Revalidation proves liveness and re-applies authorization. A refreshed ID token carrying `groups` is authoritative and can promote or demote. One that omits them says nothing about entitlement, so the grant is left for the next interactive login rather than read as renewed or withdrawn.
 - The display name and username are read once, while the account is created, so a refresh never renames anybody.
 - `invalid_grant` drops the session and every Home Assistant refresh token derived from it. A session with no external refresh token is dropped at its hard deadline; until then `async_validate_refresh_token` rejects late attempts.
@@ -139,7 +139,7 @@ Ending the sessions of an identity provider removes every Home Assistant refresh
 
 - Every endpoint must be HTTPS, including `userinfo_endpoint` and `revocation_endpoint` from discovery, which carry bearer and refresh tokens.
 - No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
-- Discovery documents and key sets are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response.
+- Discovery documents, key sets and token responses are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response. The engine posts to the token endpoint itself for this, instead of through `helpers/oauth2.async_token_request`.
 - All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
 - The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
@@ -150,9 +150,9 @@ Ending the sessions of an identity provider removes every Home Assistant refresh
 - Token responses must be labelled `Bearer`, compared case insensitively, because the access token is sent to userinfo as a bearer. A 200 without a bearer access token is a failure too, because some providers answer errors with 200. A 429 is retried like a 5xx. Only `invalid_grant`, or a 4xx without an OAuth error code, counts as a rejected grant; another error code such as `invalid_client` is a configuration problem, so sessions keep their hard deadline instead of all ending, and identity provider admins are not demoted, when a client secret expires.
 - ID token algorithms are an allowlist intersected with what the provider advertises; `none` and the HMAC family are never accepted.
 - A key is only used when the provider publishes it for verifying signatures, and a key that declares an algorithm is held to it.
-- `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway. `at_hash` is verified when present using constant-time comparison; EdDSA is excluded because OIDC pins no hash for it.
+- `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway. `at_hash` is verified when present; EdDSA is excluded because OIDC pins no hash for it.
 - OpenID Connect client authentication prefers `client_secret_basic` (the RFC 6749 default), falling back to `client_secret_post` only when advertised. Explicitly unsupported methods fail before the secret is sent.
-- Unknown key IDs trigger a JWKS refetch behind a cooldown, so a forged `kid` cannot hammer the provider.
+- An unknown key ID triggers one JWKS refetch per cooldown window, so a forged `kid` cannot hammer the provider. The window counts only these refetches, not regular fetches, so a key rotation right after a fetch still works.
 - The store uses `private=True` and atomic writes. It holds the identity provider registry and the sessions with their external refresh tokens, but never client secrets; those live in config entries.
 - Stored records and sessions are validated during eager initialization. Unreadable entries are discarded, and sessions without a registered identity provider or without a credential of the same subject are pruned before revalidation starts.
 
