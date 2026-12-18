@@ -29,6 +29,7 @@ from .decorators import (
     async_response,
     require_admin,
     require_step_up,
+    require_step_up_or_deprecate,
     websocket_command,
     ws_require_user,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "event_message",
     "require_admin",
     "require_step_up",
+    "require_step_up_or_deprecate",
     "result_message",
     "websocket_command",
     "ws_require_user",
