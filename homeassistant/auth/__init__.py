@@ -1,7 +1,7 @@
 """Provide an authentication layer for Home Assistant."""
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from functools import partial
@@ -25,6 +25,8 @@ from homeassistant.data_entry_flow import (
     FlowResultType,
     UnknownHandler,
 )
+from homeassistant.exceptions import StepUpRequired
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.util import dt as dt_util
 
@@ -50,7 +52,9 @@ EVENT_USER_ADDED = "user_added"
 EVENT_USER_UPDATED = "user_updated"
 EVENT_USER_REMOVED = "user_removed"
 
-STEP_UP_VALIDITY = timedelta(minutes=5)
+STEP_UP_VALIDITY = timedelta(minutes=15)
+STEP_UP_MAX_ATTEMPTS = 5
+STEP_UP_ATTEMPT_WINDOW = timedelta(minutes=5)
 
 type _MfaModuleDict = dict[str, MultiFactorAuthModule]
 type _ProviderKey = tuple[str, str | None]
@@ -239,9 +243,11 @@ class AuthManager:
         self._mfa_modules = mfa_modules
         self.login_flow = AuthManagerFlowManager(hass, self)
         self._revoke_callbacks: dict[str, set[CALLBACK_TYPE]] = {}
-        self._create_user_lock = asyncio.Lock()
-        # Refresh token id to when its step up proof stops counting.
+        # Refresh token id to when its step up window closes.
         self._step_ups: dict[str, datetime] = {}
+        # User id to the monotonic times of their recent step up attempts.
+        self._step_up_attempts: dict[str, deque[float]] = {}
+        self._create_user_lock = asyncio.Lock()
         self._credentials_revoked_listeners: set[
             Callable[[models.Credentials], None]
         ] = set()
@@ -363,12 +369,15 @@ class AuthManager:
     @callback
     def async_get_step_up_providers(self, user: models.User) -> list[AuthProvider]:
         """Return the providers the user can prove their identity with again."""
-        return [
-            provider
-            for credential in user.credentials
-            if (provider := self._async_get_auth_provider(credential)) is not None
-            and provider.support_step_up
-        ]
+        # A user can have several credentials of one provider.
+        return list(
+            dict.fromkeys(
+                provider
+                for credential in user.credentials
+                if (provider := self._async_get_auth_provider(credential)) is not None
+                and provider.support_step_up
+            )
+        )
 
     @callback
     def async_get_interactive_refresh_token(
@@ -397,25 +406,87 @@ class AuthManager:
         ) is None:
             raise InvalidStepUpError("Step up needs an interactive session.")
 
-        await provider.async_verify_step_up(refresh_token.user, data, context)
+        await self.async_verify_user(refresh_token.user, provider, data, context)
         self._step_ups[refresh_token.id] = dt_util.utcnow() + STEP_UP_VALIDITY
 
+    async def async_verify_user(
+        self,
+        user: models.User,
+        provider: AuthProvider,
+        data: Mapping[str, Any],
+        context: AuthFlowContext | None,
+    ) -> None:
+        """Verify a signed in user again, within a per-user attempt budget."""
+        # Shared by all sessions and callers, and counted before verifying, so a
+        # stolen session can't guess the password quickly, not even in parallel.
+        attempts = self._step_up_attempts.setdefault(user.id, deque())
+        now = time.monotonic()
+        while attempts and attempts[0] <= now - STEP_UP_ATTEMPT_WINDOW.total_seconds():
+            attempts.popleft()
+        if len(attempts) >= STEP_UP_MAX_ATTEMPTS:
+            raise InvalidStepUpError("Too many attempts, try again later.")
+        attempts.append(now)
+
+        await provider.async_verify_step_up(user, data, context)
+        self._step_up_attempts.pop(user.id, None)
+
     @callback
-    def async_consume_step_up(self, refresh_token_id: str | None) -> bool:
-        """Return if the session recently proved its user, using up the proof."""
+    def async_get_step_up_expiry(self, refresh_token_id: str | None) -> datetime | None:
+        """Return until when the session may make sensitive changes, if it may."""
         if (
             refresh_token := self.async_get_interactive_refresh_token(refresh_token_id)
         ) is None:
-            return False
+            return None
 
         now = dt_util.utcnow()
-        if (expires := self._step_ups.pop(refresh_token.id, None)) is not None:
-            return now < expires
+        if (expires := self._step_ups.get(refresh_token.id)) is not None:
+            if now < expires:
+                return expires
+            del self._step_ups[refresh_token.id]
 
-        # A user nothing can re-verify, such as one created by an identity
-        # provider, has to rely on having signed in moments ago.
-        return now < refresh_token.created_at + STEP_UP_VALIDITY and not (
-            self.async_get_step_up_providers(refresh_token.user)
+        # Signing in moments ago proved the user as well as a step up does,
+        # unless a provider could verify them while the sign in didn't, like a
+        # trusted network sign in of a user with a password.
+        expires = refresh_token.created_at + STEP_UP_VALIDITY
+        if now >= expires:
+            return None
+        if (providers := self.async_get_step_up_providers(refresh_token.user)) and (
+            refresh_token.credential is None
+            or self._async_get_auth_provider(refresh_token.credential) not in providers
+        ):
+            return None
+        return expires
+
+    @callback
+    def async_has_step_up(self, refresh_token_id: str | None) -> bool:
+        """Return if the session may make sensitive changes right now."""
+        return self.async_get_step_up_expiry(refresh_token_id) is not None
+
+    @callback
+    def async_require_step_up(self, refresh_token_id: str | None, action: str) -> None:
+        """Raise if the session may not make the sensitive change named by action."""
+        if self.async_has_step_up(refresh_token_id):
+            return
+        if (
+            refresh_token_id is None
+            or (refresh_token := self.async_get_refresh_token(refresh_token_id)) is None
+            or refresh_token.token_type == models.TOKEN_TYPE_NORMAL
+        ):
+            raise StepUpRequired
+        # Long-lived access tokens and add-ons through the Supervisor can't step
+        # up. Deprecated in 2026.11.
+        ir.async_create_issue(
+            self.hass,
+            "auth",
+            f"deprecated_token_step_up_{refresh_token.id}",
+            breaks_in_ha_version="2027.5.0",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="deprecated_token_step_up",
+            translation_placeholders={
+                "name": refresh_token.client_name or refresh_token.user.name or "",
+                "action": action,
+            },
         )
 
     async def async_get_or_create_user(
