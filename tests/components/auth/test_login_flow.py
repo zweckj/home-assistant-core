@@ -6,7 +6,7 @@ from http import HTTPStatus
 from ipaddress import ip_address
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient
@@ -27,7 +27,7 @@ from homeassistant.auth.providers.oidc import OidcAuthProvider
 from homeassistant.auth.providers.oidc.client import TokenResponse
 from homeassistant.auth.providers.oidc.spec import IdentityProvider, OpenIDConnect
 from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
-from homeassistant.components.auth import indieauth
+from homeassistant.components.auth import indieauth, login_flow
 from homeassistant.components.auth.identity_providers import LOGIN_CALLBACK_PATH
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import async_process_ha_core_config
@@ -1183,6 +1183,34 @@ async def test_oidc_callback_resumes_the_flow(
 
     flow_id = location.query["flow_id"]
     assert hass.auth.login_flow.async_get(flow_id)["step_id"] == "finish"
+
+
+@pytest.mark.parametrize(
+    ("secure", "name", "path"),
+    [
+        pytest.param(True, "__Host-hass_login_browser_flow", "/", id="https"),
+        pytest.param(False, "hass_login_browser_flow", "/auth", id="http"),
+    ],
+)
+def test_browser_cookie_is_host_only_over_https(
+    secure: bool, name: str, path: str
+) -> None:
+    """Test a sibling domain can't plant the browser cookie of an HTTPS login."""
+    response = web.Response()
+
+    login_flow._set_browser_token(Mock(secure=secure), response, "flow", "token")
+
+    assert response.cookies[name]["path"] == path
+    assert bool(response.cookies[name]["secure"]) is secure
+
+
+def test_browser_cookie_without_host_prefix_is_ignored_over_https() -> None:
+    """Test an HTTPS request only trusts the __Host- cookie."""
+    request = Mock(secure=True, cookies={"hass_login_browser_flow": "token"})
+
+    assert not login_flow._has_browser_token(
+        request, {"flow_id": "flow", "context": {"browser_token": "token"}}
+    )
 
 
 async def test_oidc_callback_renews_the_browser_cookie(

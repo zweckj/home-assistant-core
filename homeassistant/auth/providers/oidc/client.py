@@ -33,6 +33,7 @@ from homeassistant.helpers.oauth2 import (
     client_auth,
     compute_code_challenge,
 )
+from homeassistant.util.json import json_loads
 
 from .const import (
     ALLOWED_ID_TOKEN_ALGORITHMS,
@@ -43,6 +44,7 @@ from .const import (
     HTTP_TIMEOUT,
     JWKS_CACHE_TTL,
     JWKS_REFETCH_COOLDOWN,
+    MAX_RESPONSE_BYTES,
     PKCE_CHALLENGE_METHOD,
     PROVIDER_TYPE,
 )
@@ -108,6 +110,7 @@ class ProviderMetadata:
     id_token_signing_alg_values_supported: tuple[str, ...] = ()
     token_endpoint_auth_methods_supported: tuple[str, ...] = ()
     scopes_supported: tuple[str, ...] = ()
+    authorization_response_iss_parameter_supported: bool = False
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -154,6 +157,7 @@ _DISCOVERY_SCHEMA = probatio.Schema(
         probatio.Optional("token_endpoint_auth_methods_supported"): _STRINGS,
         probatio.Optional("scopes_supported"): _STRINGS,
         probatio.Optional("code_challenge_methods_supported"): _STRINGS,
+        probatio.Optional("authorization_response_iss_parameter_supported"): bool,
     },
     extra=probatio.REMOVE_EXTRA,
 )
@@ -221,11 +225,17 @@ async def _async_fetch_json(hass: HomeAssistant, url: str, what: str) -> Any:
                 raise OidcDiscoveryError(
                     f"Got status {response.status} fetching the {what}"
                 )
-            return await response.json(content_type=None)
+            body = await response.content.read(MAX_RESPONSE_BYTES + 1)
     except TimeoutError as err:
         raise OidcTransientError(f"Timeout fetching the {what}") from err
     except ClientError as err:
         raise OidcTransientError(f"Error fetching the {what}: {err}") from err
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise OidcDiscoveryError(
+            f"The {what} is larger than {MAX_RESPONSE_BYTES} bytes"
+        )
+    try:
+        return json_loads(body)
     except ValueError as err:
         raise OidcDiscoveryError(f"The {what} is not valid JSON") from err
 
@@ -253,7 +263,7 @@ async def _async_token_request(
                 token_url,
                 data,
                 domain=PROVIDER_TYPE,
-                headers={"Accept": "application/json", **headers},
+                headers=headers,
                 allow_redirects=False,
             )
     except OAuth2TokenRequestReauthError as err:
@@ -330,6 +340,21 @@ class OidcClient:
             self._metadata = metadata
             self._metadata_fetched_at = time.time()
             return metadata
+
+    async def async_verify_authorization_issuer(self, iss: str | None) -> None:
+        """Check who sent the browser back with the code (RFC 9207).
+
+        All identity providers share one redirect URI, so without this a
+        malicious one could get the code of another sent to it.
+        """
+        if iss is None:
+            if (
+                await self.async_metadata()
+            ).authorization_response_iss_parameter_supported:
+                raise OidcError("The authorization response does not name its issuer")
+            return
+        if iss != self.issuer:
+            raise OidcError("The authorization response comes from another issuer")
 
     def async_authorize_url(
         self,

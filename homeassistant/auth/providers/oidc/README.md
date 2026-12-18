@@ -84,6 +84,9 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 
 - Every endpoint must be HTTPS, including `revocation_endpoint` from discovery, which carries refresh tokens.
 - No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
+- Discovery documents and key sets are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response.
+- All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
+- The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
 - The discovery document is read from the issuer's well-known path, and its issuer must match the configured issuer exactly. A trailing slash is part of the identifier, so accepting either spelling would weaken issuer binding.
 - PKCE is always `S256`. A provider advertising challenge methods without it is refused rather than downgraded to `plain`.

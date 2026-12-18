@@ -1956,6 +1956,31 @@ async def test_finish_oidc_abort_branches(
     assert result["reason"] == reason
 
 
+async def test_finish_refuses_a_response_from_another_issuer(
+    provider: OidcProvider,
+) -> None:
+    """Test the code is not sent anywhere when another issuer sent it back."""
+    flow = oidc_auth.OidcLoginFlow(provider.child)
+    flow._attempt = oidc_auth._Attempt(
+        redirect_uri=REDIRECT_URI,
+        generation=provider.child.generation,
+        client=(client := AsyncMock()),
+        protocol=provider.child.spec.protocol,
+    )
+    client.async_verify_authorization_issuer.side_effect = OidcError("other issuer")
+    await flow.async_step_authorize(
+        {"code": "code", "iss": "https://other-idp.example.com"}
+    )
+
+    result = await flow.async_step_finish()
+
+    assert result["reason"] == "authorize_failed"
+    client.async_verify_authorization_issuer.assert_awaited_once_with(
+        "https://other-idp.example.com"
+    )
+    client.async_exchange_code.assert_not_called()
+
+
 async def test_root_remaining_lifecycle_branches(
     hass: HomeAssistant,
     manager: auth.AuthManager,

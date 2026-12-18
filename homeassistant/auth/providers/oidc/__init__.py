@@ -462,6 +462,7 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         self._attempt: _Attempt | None = None
         self._code: str | None = None
         self._error: str | None = None
+        self._iss: str | None = None
 
     @override
     async def async_step_init(
@@ -512,6 +513,7 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if user_input is not None:
             self._code = user_input.get("code")
             self._error = user_input.get("error")
+            self._iss = user_input.get("iss")
         return self.async_external_step_done(next_step_id="finish")
 
     async def async_step_finish(
@@ -528,6 +530,12 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if not provider.async_is_current(attempt.generation):
             return self.async_abort(reason="configuration_changed")
         client = attempt.client
+
+        try:
+            await client.async_verify_authorization_issuer(self._iss)
+        except OidcError as err:
+            _LOGGER.error("Refusing the authorization response: %s", err)
+            return self.async_abort(reason="authorize_failed")
 
         try:
             tokens = await client.async_exchange_code(
