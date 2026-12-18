@@ -329,6 +329,7 @@ async def _async_token_request(
                 domain=PROVIDER_TYPE,
                 headers=headers,
                 allow_redirects=False,
+                return_error_body=True,
             )
     except OAuth2TokenRequestReauthError as err:
         raise OidcInvalidGrantError("The identity provider rejected the grant") from err
@@ -345,7 +346,12 @@ async def _async_token_request(
     except ValueError as err:
         raise OidcTokenError("Token endpoint returned invalid JSON") from err
 
-    # Also refuses a 200 that carries an error instead of tokens.
+    # Only a revoked or expired grant ends sessions; another error, such as
+    # invalid_client, is a configuration problem the provider may recover from.
+    if body.get("error") == "invalid_grant":
+        raise OidcInvalidGrantError("The identity provider rejected the grant")
+
+    # Also refuses a 200, or another error, that carries no tokens.
     try:
         body = _TOKEN_RESPONSE_SCHEMA(body)
     except probatio.Invalid as err:
