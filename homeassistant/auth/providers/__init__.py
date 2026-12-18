@@ -49,6 +49,10 @@ class InvalidStepUpError(HomeAssistantError):
     """Raised when a signed in user could not be verified again."""
 
 
+class StepUpAttemptsExceededError(InvalidStepUpError):
+    """Raised when a user tried to verify themselves again too often."""
+
+
 class AuthProvider:
     """Provider of user authentication."""
 
@@ -80,6 +84,16 @@ class AuthProvider:
         """Return the name of the auth provider."""
         return self.config.get(CONF_NAME, self.DEFAULT_TITLE)  # type: ignore[no-any-return]
 
+    @property
+    def support_step_up(self) -> bool:
+        """Return whether the provider can re-verify an already signed in user."""
+        return False
+
+    @property
+    def support_multiple_credentials(self) -> bool:
+        """Return whether a user can have several credentials of this provider."""
+        return False
+
     async def async_credentials(self) -> list[Credentials]:
         """Return all credentials of this provider."""
         users = await self.store.async_get_users()
@@ -94,7 +108,7 @@ class AuthProvider:
         ]
 
     @callback
-    def async_create_credentials(self, data: dict[str, str]) -> Credentials:
+    def async_create_credentials(self, data: dict[str, Any]) -> Credentials:
         """Create credentials."""
         return Credentials(
             auth_provider_type=self.type, auth_provider_id=self.id, data=data
@@ -117,6 +131,11 @@ class AuthProvider:
         """
         return True
 
+    @callback
+    def async_can_login_with_credentials(self, credentials: Credentials) -> bool:
+        """Return if the credentials are a login the user can fall back to."""
+        return True
+
     async def async_get_or_create_credentials(
         self, flow_result: Mapping[str, str]
     ) -> Credentials:
@@ -130,6 +149,12 @@ class AuthProvider:
 
         Will be used to populate info when creating a new user.
         """
+        raise NotImplementedError
+
+    async def async_start_step_up(
+        self, user: User, context: AuthFlowContext | None
+    ) -> dict[str, Any]:
+        """Return the data the client needs to build a step up proof."""
         raise NotImplementedError
 
     async def async_verify_step_up(
@@ -251,10 +276,17 @@ class MfaLoginFlow[_AuthProviderT: AuthProvider = AuthProvider](
     @override
     async def async_finish(self, flow_result: Any) -> AuthFlowResult:
         """Ask for a second factor before finishing, if the user enabled one."""
-        credentials = await self._auth_provider.async_get_or_create_credentials(
-            flow_result
+        return await self.async_finish_credentials(
+            await self._auth_provider.async_get_or_create_credentials(flow_result)
         )
 
+    async def async_finish_credentials(
+        self, credentials: Credentials
+    ) -> AuthFlowResult:
+        """Ask for a second factor before finishing with resolved credentials.
+
+        For flows that resolve the credentials themselves.
+        """
         # New credentials are not linked to a user that could have enabled MFA
         if not credentials.is_new and (
             user := await self._auth_manager.async_get_user_by_credentials(credentials)
