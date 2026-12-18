@@ -51,8 +51,6 @@ from . import (
     LoginFlow,
 )
 
-REQUIREMENTS = ["webauthn==3.0.0"]
-
 _LOGGER = logging.getLogger(__name__)
 
 WEBAUTHN_PROVIDER_TYPE: Final = "webauthn"
