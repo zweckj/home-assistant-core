@@ -19,12 +19,6 @@ CLIENT_ID = "client-id"
 CLIENT_SECRET = "client-secret"
 
 
-@pytest.fixture(autouse=True)
-def set_url(hass: HomeAssistant) -> None:
-    """Set a Home Assistant URL for redirect URI discovery."""
-    hass.config.external_url = "https://example.com"
-
-
 @pytest.fixture
 def mock_setup_entry() -> Generator[AsyncMock]:
     """Mock setting up a config entry."""
