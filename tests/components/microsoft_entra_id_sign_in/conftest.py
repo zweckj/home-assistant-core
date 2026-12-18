@@ -5,8 +5,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from homeassistant.core import HomeAssistant
-
 
 @pytest.fixture
 def mock_setup_entry() -> Generator[AsyncMock]:
@@ -26,9 +24,3 @@ def mock_unload_entry() -> Generator[AsyncMock]:
         return_value=True,
     ) as mock_unload:
         yield mock_unload
-
-
-@pytest.fixture
-def ha_url(hass: HomeAssistant) -> None:
-    """Set a Home Assistant URL for redirect URI discovery."""
-    hass.config.external_url = "https://example.com"

@@ -8,7 +8,6 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from homeassistant.components.github_sign_in.const import DOMAIN
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
-from homeassistant.core import HomeAssistant
 
 CLIENT_ID = "github-client-id"
 CLIENT_SECRET = "github-client-secret"
@@ -32,9 +31,3 @@ def mock_setup_entry() -> Generator[AsyncMock]:
 def github_sign_in_entry() -> MockConfigEntry:
     """Return a GitHub Sign-In config entry."""
     return MockConfigEntry(domain=DOMAIN, title=TITLE, data=USER_INPUT)
-
-
-@pytest.fixture
-def external_url(hass: HomeAssistant) -> None:
-    """Set an external URL on Home Assistant."""
-    hass.config.external_url = "https://example.com"

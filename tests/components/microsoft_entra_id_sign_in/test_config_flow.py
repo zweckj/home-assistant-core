@@ -1,6 +1,5 @@
 """Test the Microsoft Entra ID Sign-In config flow."""
 
-from collections.abc import Generator
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -37,16 +36,6 @@ USER_INPUT = {
 }
 
 
-@pytest.fixture
-def mock_validate() -> Generator[AsyncMock]:
-    """Mock identity provider validation."""
-    with patch(
-        "homeassistant.components.auth.identity_provider_flow.async_validate_identity_provider",
-        AsyncMock(),
-    ) as validate:
-        yield validate
-
-
 async def _async_configure_user(
     hass: HomeAssistant, user_input: dict[str, str]
 ) -> ConfigFlowResult:
@@ -58,8 +47,10 @@ async def _async_configure_user(
     return await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
 
 
-@pytest.mark.usefixtures("ha_url", "mock_setup_entry", "oidc_auth")
-async def test_user_flow(hass: HomeAssistant, mock_validate: AsyncMock) -> None:
+@pytest.mark.usefixtures("sign_in_external_url", "mock_setup_entry", "oidc_auth")
+async def test_user_flow(
+    hass: HomeAssistant, mock_validate_identity_provider: AsyncMock
+) -> None:
     """Test the user flow creates an entry for the tenant, normalizing its ID."""
     result = await _async_configure_user(
         hass, USER_INPUT | {CONF_TENANT_ID: f" {TENANT_ID_UPPER} "}
@@ -69,7 +60,7 @@ async def test_user_flow(hass: HomeAssistant, mock_validate: AsyncMock) -> None:
     assert result["title"] == f"Microsoft Entra ID ({TENANT_ID})"
     assert result["data"] == USER_INPUT
     assert result["result"].unique_id == TENANT_ID
-    mock_validate.assert_awaited_once()
+    mock_validate_identity_provider.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -80,9 +71,12 @@ async def test_user_flow(hass: HomeAssistant, mock_validate: AsyncMock) -> None:
         pytest.param(CONSUMERS_TENANT_ID, "personal_accounts", id="personal-accounts"),
     ],
 )
-@pytest.mark.usefixtures("ha_url", "mock_setup_entry", "oidc_auth")
+@pytest.mark.usefixtures("sign_in_external_url", "mock_setup_entry", "oidc_auth")
 async def test_user_flow_refuses_other_tenants(
-    hass: HomeAssistant, mock_validate: AsyncMock, tenant_id: str, error: str
+    hass: HomeAssistant,
+    mock_validate_identity_provider: AsyncMock,
+    tenant_id: str,
+    error: str,
 ) -> None:
     """Test only the ID of one organization's tenant is accepted.
 
@@ -92,7 +86,7 @@ async def test_user_flow_refuses_other_tenants(
     result = await _async_configure_user(hass, USER_INPUT | {CONF_TENANT_ID: tenant_id})
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {CONF_TENANT_ID: error}
-    mock_validate.assert_not_awaited()
+    mock_validate_identity_provider.assert_not_awaited()
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], USER_INPUT
@@ -118,15 +112,15 @@ async def test_user_flow_refuses_other_tenants(
         pytest.param(RuntimeError("boom"), "unknown", id="unknown"),
     ],
 )
-@pytest.mark.usefixtures("ha_url", "mock_setup_entry", "oidc_auth")
+@pytest.mark.usefixtures("sign_in_external_url", "mock_setup_entry", "oidc_auth")
 async def test_user_flow_validation_errors_recover(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
     side_effect: Exception,
     error: str,
 ) -> None:
     """Test validation errors recover."""
-    mock_validate.side_effect = [side_effect, None]
+    mock_validate_identity_provider.side_effect = [side_effect, None]
 
     result = await _async_configure_user(hass, USER_INPUT)
     assert result["type"] is FlowResultType.FORM
@@ -138,10 +132,10 @@ async def test_user_flow_validation_errors_recover(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"] == USER_INPUT
-    assert mock_validate.await_count == 2
+    assert mock_validate_identity_provider.await_count == 2
 
 
-@pytest.mark.usefixtures("ha_url", "oidc_auth")
+@pytest.mark.usefixtures("sign_in_external_url", "oidc_auth")
 async def test_user_flow_already_configured(hass: HomeAssistant) -> None:
     """Test already configured abort."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=TENANT_ID, data=USER_INPUT)
@@ -153,7 +147,7 @@ async def test_user_flow_already_configured(hass: HomeAssistant) -> None:
     assert result["reason"] == "already_configured"
 
 
-@pytest.mark.usefixtures("ha_url")
+@pytest.mark.usefixtures("sign_in_external_url")
 async def test_user_flow_identity_providers_disabled(hass: HomeAssistant) -> None:
     """Test identity providers disabled abort."""
     result = await hass.config_entries.flow.async_init(
@@ -182,7 +176,7 @@ async def test_user_flow_no_url_available(hass: HomeAssistant) -> None:
 @pytest.mark.usefixtures("mock_setup_entry", "oidc_auth")
 async def test_reconfigure_success(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
 ) -> None:
     """Test reconfigure success."""
     entry = MockConfigEntry(domain=DOMAIN, data=USER_INPUT, unique_id=TENANT_ID)
@@ -200,7 +194,7 @@ async def test_reconfigure_success(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert entry.data == USER_INPUT | {CONF_CLIENT_SECRET: NEW_CLIENT_SECRET}
-    mock_validate.assert_awaited_once()
+    mock_validate_identity_provider.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -217,12 +211,12 @@ async def test_reconfigure_success(
 @pytest.mark.usefixtures("mock_setup_entry", "oidc_auth")
 async def test_reconfigure_error_recovers(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
     side_effect: Exception,
     error: str,
 ) -> None:
     """Test reconfigure validation error recovers."""
-    mock_validate.side_effect = [side_effect, None]
+    mock_validate_identity_provider.side_effect = [side_effect, None]
     entry = MockConfigEntry(domain=DOMAIN, data=USER_INPUT, unique_id=TENANT_ID)
     entry.add_to_hass(hass)
 
@@ -241,13 +235,13 @@ async def test_reconfigure_error_recovers(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
-    assert mock_validate.await_count == 2
+    assert mock_validate_identity_provider.await_count == 2
 
 
 @pytest.mark.usefixtures("mock_setup_entry", "oidc_auth")
 async def test_options_success(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
 ) -> None:
     """Test options success."""
     entry = MockConfigEntry(
@@ -276,7 +270,7 @@ async def test_options_success(
         CONF_ADMIN_GROUP: ADMIN_GROUP,
         CONF_REVALIDATE_INTERVAL: 60,
     }
-    mock_validate.assert_awaited_once()
+    mock_validate_identity_provider.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -293,12 +287,12 @@ async def test_options_success(
 @pytest.mark.usefixtures("mock_setup_entry", "oidc_auth")
 async def test_options_errors_recover(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
     side_effect: Exception,
     error: str,
 ) -> None:
     """Test options errors recover."""
-    mock_validate.side_effect = [side_effect, None]
+    mock_validate_identity_provider.side_effect = [side_effect, None]
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=USER_INPUT,
@@ -333,4 +327,4 @@ async def test_options_errors_recover(
         CONF_ADMIN_GROUP: "",
         CONF_REVALIDATE_INTERVAL: 60,
     }
-    assert mock_validate.await_count == 2
+    assert mock_validate_identity_provider.await_count == 2
