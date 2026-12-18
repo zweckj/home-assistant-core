@@ -84,7 +84,7 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 
 - Every endpoint must be HTTPS, including `revocation_endpoint` from discovery, which carries refresh tokens.
 - No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
-- Discovery documents and key sets are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response.
+- Discovery documents, key sets and token responses are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response. The engine posts to the token endpoint itself for this, instead of through `helpers/oauth2.async_token_request`.
 - All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
 - The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
@@ -95,7 +95,7 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 - A key is only used when the provider publishes it for verifying signatures, and a key that declares an algorithm is held to it.
 - `iss`, `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway. `at_hash` is verified when present; EdDSA is excluded because OIDC pins no hash for it.
 - Client authentication prefers `client_secret_basic` (the RFC 6749 default), falling back to `client_secret_post` only when advertised. Explicitly unsupported methods fail before the secret is sent.
-- Unknown key IDs trigger a JWKS refetch behind a cooldown, so a forged `kid` cannot hammer the provider.
+- An unknown key ID triggers one JWKS refetch per cooldown window, so a forged `kid` cannot hammer the provider. The window counts only these refetches, not regular fetches, so a key rotation right after a fetch still works.
 - The store uses `private=True` and atomic writes. It only holds the identity provider registry, never client secrets; those live in config entries. Unreadable records are discarded.
 
 ## How it works
