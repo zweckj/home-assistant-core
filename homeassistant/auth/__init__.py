@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from functools import partial
 import logging
@@ -211,6 +211,9 @@ class AuthManager:
         # session that ended them.
         self._step_ups_ended: dict[str, tuple[datetime, str | None]] = {}
         self._create_user_lock = asyncio.Lock()
+        self._credentials_revoked_listeners: set[
+            Callable[[models.Credentials], None]
+        ] = set()
         self._expire_callback: CALLBACK_TYPE | None = None
         self._remove_expired_job = HassJob(
             self._async_remove_expired_refresh_tokens, job_type=HassJobType.Callback
@@ -623,6 +626,55 @@ class AuthManager:
                 and refresh_token.credential.id == credentials.id
             ):
                 self.async_remove_refresh_token(refresh_token)
+
+    @callback
+    def async_has_other_login_method(
+        self, user: models.User, *credentials: models.Credentials
+    ) -> bool:
+        """Test if the user can still log in without the given credentials."""
+        removed = {credential.id for credential in credentials}
+        return any(
+            credential.id not in removed
+            and (provider := self._async_get_auth_provider(credential)) is not None
+            and provider.async_can_login_with_credentials(credential)
+            for credential in user.credentials
+        )
+
+    async def async_remove_refresh_tokens_for_credentials(
+        self, credentials: models.Credentials
+    ) -> None:
+        """Remove every refresh token issued for these credentials.
+
+        Matches on the credentials each token was issued for, so this still works
+        after the credentials were detached from their user.
+        """
+        for user in await self.async_get_users():
+            for refresh_token in list(user.refresh_tokens.values()):
+                if (
+                    refresh_token.credential is not None
+                    and refresh_token.credential.id == credentials.id
+                ):
+                    self.async_remove_refresh_token(refresh_token)
+
+        for listener in list(self._credentials_revoked_listeners):
+            listener(credentials)
+
+    @callback
+    def async_add_credentials_revoked_listener(
+        self, listener: Callable[[models.Credentials], None]
+    ) -> CALLBACK_TYPE:
+        """Call the listener whenever every login for some credentials is revoked.
+
+        Lets holders of state derived from a login, such as pending
+        authorization codes, drop it together with the sessions.
+        """
+        self._credentials_revoked_listeners.add(listener)
+
+        @callback
+        def remove_listener() -> None:
+            self._credentials_revoked_listeners.discard(listener)
+
+        return remove_listener
 
     async def async_enable_user_mfa(
         self, user: models.User, mfa_module_id: str, data: Any

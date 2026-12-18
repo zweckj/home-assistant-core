@@ -1828,6 +1828,121 @@ async def test_a_provider_that_cannot_initialize_is_not_fatal(
     assert len(manager.auth_providers) == 1
 
 
+async def test_has_other_login_method(mock_hass) -> None:
+    """Test what counts as another way into an account."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass,
+        [
+            {"type": "insecure_example", "users": []},
+            {"type": "trusted_networks", "trusted_networks": ["192.168.0.0/24"]},
+        ],
+        [],
+    )
+    user = MockUser().add_to_auth_manager(manager)
+    credentials = manager.auth_providers[0].async_create_credentials(
+        {"username": "test-user"}
+    )
+    await manager.async_link_user(user, credentials)
+
+    assert manager.async_has_other_login_method(user, credentials) is False
+
+    second = manager.auth_providers[0].async_create_credentials({"username": "second"})
+    user.credentials.append(second)
+    assert manager.async_has_other_login_method(user, credentials) is True
+    # Removing both at once would leave nothing to log in with.
+    assert manager.async_has_other_login_method(user, credentials, second) is False
+
+    # A credential of a provider that is no longer configured cannot be used.
+    user.credentials.remove(second)
+    user.credentials.append(
+        Credentials(
+            auth_provider_type="insecure_example",
+            auth_provider_id="removed",
+            data={},
+        )
+    )
+    assert manager.async_has_other_login_method(user, credentials) is False
+
+    # A trusted network login only works from that network, so it is not a
+    # fallback the user can rely on to get back in.
+    user.credentials[:] = [credentials]
+    trusted_networks = manager.get_auth_provider("trusted_networks", None)
+    assert trusted_networks is not None
+    user.credentials.append(
+        trusted_networks.async_create_credentials({"user_id": user.id})
+    )
+    assert manager.async_has_other_login_method(user, credentials) is False
+
+
+async def test_remove_refresh_tokens_for_credentials(mock_hass) -> None:
+    """Test only the tokens issued for the given credentials are removed."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass, [{"type": "insecure_example", "users": []}], []
+    )
+    user = MockUser().add_to_auth_manager(manager)
+    credentials = manager.auth_providers[0].async_create_credentials(
+        {"username": "test-user"}
+    )
+    await manager.async_link_user(user, credentials)
+
+    from_credentials = await manager.async_create_refresh_token(
+        user, CLIENT_ID, credential=credentials
+    )
+    unrelated = await manager.async_create_refresh_token(
+        user, "https://elsewhere.example.com/"
+    )
+
+    await manager.async_remove_refresh_tokens_for_credentials(credentials)
+
+    assert manager.async_get_refresh_token(from_credentials.id) is None
+    assert manager.async_get_refresh_token(unrelated.id) is unrelated
+
+
+async def test_remove_refresh_tokens_for_credentials_notifies_listeners(
+    mock_hass,
+) -> None:
+    """Test state derived from a login can be dropped alongside its sessions."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass, [{"type": "insecure_example", "users": []}], []
+    )
+    user = MockUser().add_to_auth_manager(manager)
+    credentials = manager.auth_providers[0].async_create_credentials(
+        {"username": "test-user"}
+    )
+    await manager.async_link_user(user, credentials)
+    revoked: list[Credentials] = []
+    remove_listener = manager.async_add_credentials_revoked_listener(revoked.append)
+
+    await manager.async_remove_refresh_tokens_for_credentials(credentials)
+    assert revoked == [credentials]
+
+    remove_listener()
+    await manager.async_remove_refresh_tokens_for_credentials(credentials)
+    assert revoked == [credentials]
+
+
+async def test_remove_refresh_tokens_for_detached_credentials(mock_hass) -> None:
+    """Test sessions can still be ended after the credentials were removed."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass, [{"type": "insecure_example", "users": []}], []
+    )
+    user = MockUser().add_to_auth_manager(manager)
+    credentials = manager.auth_providers[0].async_create_credentials(
+        {"username": "test-user"}
+    )
+    await manager.async_link_user(user, credentials)
+    refresh_token = await manager.async_create_refresh_token(
+        user, CLIENT_ID, credential=credentials
+    )
+
+    await manager.async_remove_credentials(credentials)
+    assert credentials not in user.credentials
+
+    await manager.async_remove_refresh_tokens_for_credentials(credentials)
+
+    assert manager.async_get_refresh_token(refresh_token.id) is None
+
+
 async def test_provider_initialization_is_not_swallowed_when_cancelled(
     mock_hass: HomeAssistant,
 ) -> None:
