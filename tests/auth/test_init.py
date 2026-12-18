@@ -2011,6 +2011,65 @@ async def test_step_up_proof_expires(
     assert not hass.auth.async_has_step_up(refresh_token_id)
 
 
+async def test_get_session_step_up_providers(
+    hass: HomeAssistant, hass_admin_user: MockUser, local_auth: HassAuthProvider
+) -> None:
+    """Test only a session a person signed in to can step up."""
+    hass_admin_user.credentials.append(
+        local_auth.async_create_credentials({"username": "test-user"})
+    )
+    session = await hass.auth.async_create_refresh_token(hass_admin_user, CLIENT_ID)
+    token = await hass.auth.async_create_refresh_token(
+        hass_admin_user,
+        client_name="Script",
+        token_type=auth_models.TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
+    )
+
+    assert hass.auth.async_get_session_step_up_providers(session.id) == [local_auth]
+    assert hass.auth.async_get_session_step_up_providers(token.id) == []
+    assert hass.auth.async_get_session_step_up_providers(None) == []
+
+
+async def test_end_step_ups(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_admin_user: MockUser,
+    local_auth: HassAuthProvider,
+) -> None:
+    """Test a password change ends the step ups of the user's other sessions."""
+    await hass.async_add_executor_job(
+        local_auth.data.add_auth, "test-user", "test-pass"
+    )
+    credentials = local_auth.async_create_credentials({"username": "test-user"})
+    hass_admin_user.credentials.append(credentials)
+    changing = await hass.auth.async_create_refresh_token(
+        hass_admin_user, CLIENT_ID, credential=credentials
+    )
+    signed_in = await hass.auth.async_create_refresh_token(
+        hass_admin_user, "https://signed-in.example.com/", credential=credentials
+    )
+    stepped_up = await hass.auth.async_create_refresh_token(
+        hass_admin_user, "https://stepped-up.example.com/", credential=credentials
+    )
+    freezer.tick(auth.STEP_UP_VALIDITY / 2)
+    await hass.auth.async_step_up(
+        stepped_up.id, local_auth, {"password": "test-pass"}, None
+    )
+
+    hass.auth.async_end_step_ups(hass_admin_user, changing.id)
+
+    assert hass.auth.async_has_step_up(changing.id)
+    assert not hass.auth.async_has_step_up(signed_in.id)
+    assert not hass.auth.async_has_step_up(stepped_up.id)
+
+    # Signing in again afterwards counts as usual.
+    freezer.tick(1)
+    signed_in_again = await hass.auth.async_create_refresh_token(
+        hass_admin_user, "https://again.example.com/", credential=credentials
+    )
+    assert hass.auth.async_has_step_up(signed_in_again.id)
+
+
 async def test_step_up_attempts_are_limited(
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
