@@ -1,5 +1,6 @@
 """Test the WebAuthn auth provider."""
 
+from collections.abc import Generator
 from dataclasses import asdict
 from ipaddress import ip_address
 import time
@@ -59,9 +60,16 @@ async def _add_passkey(
     return credentials
 
 
+@pytest.fixture
+def served_origin() -> Generator[None]:
+    """Treat ORIGIN as a URL of this instance."""
+    with patch(f"{webauthn.__name__}._async_relying_party", return_value=RELYING_PARTY):
+        yield
+
+
 def _credential_ids(provider: webauthn.WebAuthnProvider, user: User) -> list[str]:
     """Return the credential IDs of the user's passkeys."""
-    return [meta.credential_id for meta in provider.async_list_credentials_meta(user)]
+    return [meta.credential_id for meta in provider.async_list_credentials(user)]
 
 
 async def _linked_user(
@@ -192,8 +200,15 @@ async def test_verify_authentication_updates_the_passkey(
     assert credentials.data["last_used_at"] >= credentials.data["created_at"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(InvalidAuthenticationResponse("bad signature"), id="signature"),
+        pytest.param(ValueError("not on the curve"), id="unusable-stored-key"),
+    ],
+)
 async def test_verify_authentication_rejects_a_failed_assertion(
-    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider, error: Exception
 ) -> None:
     """Test a rejected assertion leaves the passkey's sign count alone."""
     user, [credentials] = await _linked_user(hass, provider, "credential-1")
@@ -207,7 +222,7 @@ async def test_verify_authentication_rejects_a_failed_assertion(
         ),
         patch(
             f"{webauthn.__name__}.verify_authentication_response",
-            side_effect=InvalidAuthenticationResponse("bad signature"),
+            side_effect=error,
         ),
         pytest.raises(webauthn.InvalidAuthError),
     ):
@@ -216,14 +231,34 @@ async def test_verify_authentication_rejects_a_failed_assertion(
     assert credentials.data["sign_count"] == 0
 
 
+@pytest.mark.usefixtures("served_origin")
+async def test_verify_authentication_refuses_a_malformed_user_handle(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a user handle that isn't base64url fails like any bad credential."""
+    credential = {
+        "id": "Y3JlZGVudGlhbC0x",
+        "rawId": "Y3JlZGVudGlhbC0x",
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": "e30",
+            "authenticatorData": "AAAA",
+            "signature": "AAAA",
+            "userHandle": "A",
+        },
+    }
+
+    with pytest.raises(webauthn.InvalidAuthError, match="Malformed credential"):
+        await provider.async_verify_authentication(credential, b"challenge", ORIGIN)
+
+
 async def test_registration_forgets_the_passkey_when_linking_fails(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a passkey that could not be linked can be registered again."""
     user = await hass.auth.async_create_user("Alice")
-    provider._pending_registration_challenges[user.id] = (
-        b"challenge",
-        time.time() + 60,
+    provider._pending_registrations[user.id] = webauthn._PendingChallenge(
+        b"challenge", time.time() + 60
     )
 
     with (
@@ -339,7 +374,7 @@ async def test_start_step_up_offers_the_users_passkeys(
         options = await provider.async_start_step_up(user, STEP_UP_CONTEXT)
 
     assert len(options["allowCredentials"]) == 2
-    assert user.id in provider._pending_step_up_challenges
+    assert user.id in provider._pending_step_ups
 
 
 @pytest.mark.parametrize("context", [None, CONTEXT])
@@ -357,6 +392,7 @@ async def test_verify_step_up_needs_an_origin(
         )
 
 
+@pytest.mark.usefixtures("served_origin")
 async def test_verify_step_up_rejects_a_missing_challenge(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
@@ -371,12 +407,15 @@ async def test_verify_step_up_rejects_a_missing_challenge(
         )
 
 
+@pytest.mark.usefixtures("served_origin")
 async def test_verify_step_up_rejects_an_expired_challenge(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a proof is rejected, and cleared, once the challenge has timed out."""
     user, _ = await _linked_user(hass, provider, "credential-1")
-    provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() - 1)
+    provider._pending_step_ups[user.id] = webauthn._PendingChallenge(
+        b"challenge", time.time() - 1
+    )
 
     with (
         patch.object(provider, "async_verify_authentication") as verify,
@@ -389,15 +428,18 @@ async def test_verify_step_up_rejects_an_expired_challenge(
         )
 
     verify.assert_not_awaited()
-    assert user.id not in provider._pending_step_up_challenges
+    assert user.id not in provider._pending_step_ups
 
 
+@pytest.mark.usefixtures("served_origin")
 async def test_step_up_succeeds_with_the_users_passkey(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a valid passkey proof from the user clears the step up challenge."""
     user, [credentials] = await _linked_user(hass, provider, "credential-1")
-    provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() + 60)
+    provider._pending_step_ups[user.id] = webauthn._PendingChallenge(
+        b"challenge", time.time() + 60
+    )
 
     with patch.object(
         provider, "async_verify_authentication", return_value=credentials
@@ -409,16 +451,19 @@ async def test_step_up_succeeds_with_the_users_passkey(
         )
 
     verify.assert_awaited_once_with("assertion", b"challenge", ORIGIN)
-    assert user.id not in provider._pending_step_up_challenges
+    assert user.id not in provider._pending_step_ups
 
 
+@pytest.mark.usefixtures("served_origin")
 async def test_step_up_rejects_a_passkey_from_another_user(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a proof made with someone else's passkey does not count."""
     user, _ = await _linked_user(hass, provider, "credential-1")
     _, [others] = await _linked_user(hass, provider, "credential-2")
-    provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() + 60)
+    provider._pending_step_ups[user.id] = webauthn._PendingChallenge(
+        b"challenge", time.time() + 60
+    )
 
     with (
         patch.object(provider, "async_verify_authentication", return_value=others),
@@ -431,12 +476,15 @@ async def test_step_up_rejects_a_passkey_from_another_user(
         )
 
 
+@pytest.mark.usefixtures("served_origin")
 async def test_verify_step_up_wraps_a_failed_assertion(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
     """Test a rejected passkey assertion surfaces as a step up failure."""
     user, _ = await _linked_user(hass, provider, "credential-1")
-    provider._pending_step_up_challenges[user.id] = (b"challenge", time.time() + 60)
+    provider._pending_step_ups[user.id] = webauthn._PendingChallenge(
+        b"challenge", time.time() + 60
+    )
 
     with (
         patch.object(
@@ -456,10 +504,10 @@ async def test_verify_step_up_wraps_a_failed_assertion(
 @pytest.mark.parametrize(
     ("context", "reason"),
     [
-        (CONTEXT, "missing_origin"),
+        (CONTEXT, "invalid_origin"),
         (
             AuthFlowContext(ip_address=ip_address("192.168.1.10"), origin=None),
-            "missing_origin",
+            "invalid_origin",
         ),
         (
             AuthFlowContext(
@@ -532,7 +580,7 @@ async def test_login_flow_rejects_an_expired_challenge(
             (provider.type, provider.id), context=STEP_UP_CONTEXT
         )
         flow = hass.auth.login_flow._progress[result["flow_id"]]
-        flow._challenge_expires_at = time.time() - 1
+        flow._pending = flow._pending._replace(expires_at=time.time() - 1)
 
         with patch.object(
             provider, "async_verify_authentication", return_value=credentials

@@ -301,10 +301,18 @@ async def test_registered_passkeys_survive_reload(
     assert restored.async_can_start_login(AuthFlowContext()) is True
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(InvalidRegistrationResponse("Invalid attestation"), id="rejected"),
+        pytest.param(ValueError("not on the curve"), id="unusable-key"),
+    ],
+)
 async def test_registration_verification_failure(
     hass: HomeAssistant,
     aiohttp_client: ClientSessionGenerator,
     webauthn_account: tuple[WebAuthnProvider, User],
+    error: Exception,
 ) -> None:
     """Test rejected registration neither stores a passkey nor links HA credentials."""
     provider, user = webauthn_account
@@ -314,7 +322,7 @@ async def test_registration_verification_failure(
 
     with patch(
         "homeassistant.auth.providers.webauthn.verify_registration_response",
-        side_effect=InvalidRegistrationResponse("Invalid attestation"),
+        side_effect=error,
     ) as verify:
         await client.send_json(
             {
@@ -330,7 +338,7 @@ async def test_registration_verification_failure(
     assert not response["success"]
     assert response["error"]["code"] == "invalid_auth"
     assert user.credentials == []
-    assert provider.async_list_credentials_meta(user) == []
+    assert provider.async_list_credentials(user) == []
 
 
 async def test_malformed_registration_response(
@@ -356,7 +364,76 @@ async def test_malformed_registration_response(
     assert not response["success"]
     assert response["error"]["code"] == "invalid_auth"
     assert user.credentials == []
-    assert provider.async_list_credentials_meta(user) == []
+    assert provider.async_list_credentials(user) == []
+
+
+async def test_registration_stops_at_the_passkey_limit(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    webauthn_account: tuple[WebAuthnProvider, User],
+) -> None:
+    """Test a user with as many passkeys as allowed can't start another one."""
+    _, user = webauthn_account
+    client = await _connect_user(hass, aiohttp_client, user, {"Origin": ORIGIN})
+
+    with patch("homeassistant.auth.providers.webauthn.MAX_PASSKEYS_PER_USER", 0):
+        await client.send_json(
+            {"id": 1, "type": "config/auth_provider/webauthn/register"}
+        )
+        response = await client.receive_json()
+
+    assert not response["success"]
+    assert response["error"]["code"] == "too_many_passkeys"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            {
+                "type": "config/auth_provider/webauthn/register_verify",
+                "credential": {},
+                "name": "x" * 65,
+            },
+            id="long-name",
+        ),
+        pytest.param(
+            {"type": "config/auth_provider/webauthn/register_verify", "credential": []},
+            id="credential-not-an-object",
+        ),
+        pytest.param(
+            {
+                "type": "config/auth_provider/webauthn/rename",
+                "credential_id": CREDENTIAL_ID,
+                "name": "",
+            },
+            id="empty-name",
+        ),
+        pytest.param(
+            {
+                "type": "config/auth_provider/webauthn/rename",
+                "credential_id": CREDENTIAL_ID,
+                "name": "x" * 65,
+            },
+            id="long-rename",
+        ),
+    ],
+)
+async def test_passkey_input_is_bounded(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    webauthn_account: tuple[WebAuthnProvider, User],
+    command: dict[str, Any],
+) -> None:
+    """Test passkey names and credentials of the wrong shape are refused."""
+    _, user = webauthn_account
+    client = await _connect_user(hass, aiohttp_client, user, {"Origin": ORIGIN})
+
+    await client.send_json({"id": 1, **command})
+    response = await client.receive_json()
+
+    assert not response["success"]
+    assert response["error"]["code"] == "invalid_format"
 
 
 @pytest.mark.usefixtures("webauthn_account")
@@ -407,7 +484,7 @@ async def test_registration_challenge_expires(
     assert not response["success"]
     assert response["error"]["code"] == "invalid_auth"
     assert user.credentials == []
-    assert provider.async_list_credentials_meta(user) == []
+    assert provider.async_list_credentials(user) == []
 
 
 @pytest.mark.usefixtures("stepped_up")
@@ -434,7 +511,7 @@ async def test_cannot_delete_last_login_method(
     assert not response["success"]
     assert response["error"]["code"] == "last_login_method"
     assert len(user.credentials) == 1
-    assert len(provider.async_list_credentials_meta(user)) == 1
+    assert len(provider.async_list_credentials(user)) == 1
     await client.send_json({"id": 4, "type": "config/auth_provider/webauthn/list"})
     assert (await client.receive_json())["success"]
 
@@ -511,7 +588,7 @@ async def test_registration_rejects_unusable_origin(
     assert not response["success"]
     assert response["error"]["code"] == "invalid_origin"
     assert user.credentials == []
-    assert provider.async_list_credentials_meta(user) == []
+    assert provider.async_list_credentials(user) == []
 
 
 @pytest.mark.parametrize(
@@ -548,7 +625,7 @@ async def test_verify_requires_a_registration(
     assert not response["success"]
     assert response["error"]["code"] == error
     assert user.credentials == []
-    assert provider.async_list_credentials_meta(user) == []
+    assert provider.async_list_credentials(user) == []
 
 
 async def test_registration_cannot_be_verified_twice(
@@ -578,7 +655,7 @@ async def test_registration_cannot_be_verified_twice(
     assert not response["success"]
     assert response["error"]["code"] == "invalid_auth"
     assert len(user.credentials) == 1
-    assert len(provider.async_list_credentials_meta(user)) == 1
+    assert len(provider.async_list_credentials(user)) == 1
 
 
 @pytest.mark.usefixtures("stepped_up")
@@ -592,7 +669,7 @@ async def test_duplicate_registration_does_not_replace_passkey(
     provider, user = webauthn_account
     client = await _connect_user(hass, aiohttp_client, user, {"Origin": ORIGIN})
     await _register_passkey(client, registration_result, 1)
-    original = provider.async_list_credentials_meta(user)
+    original = provider.async_list_credentials(user)
     await client.send_json({"id": 3, "type": "config/auth_provider/webauthn/register"})
     assert (await client.receive_json())["success"]
 
@@ -615,7 +692,7 @@ async def test_duplicate_registration_does_not_replace_passkey(
     assert not response["success"]
     assert response["error"]["code"] == "credential_already_registered"
     assert len(user.credentials) == 1
-    assert provider.async_list_credentials_meta(user) == original
+    assert provider.async_list_credentials(user) == original
     stored = user.credentials[0].data
     assert base64url_to_bytes(stored["credential_public_key"]) == b"public-key"
 
@@ -652,7 +729,7 @@ async def test_list_and_modify_only_own_passkeys(
     provider, user = webauthn_account
     owner = await _connect_user(hass, aiohttp_client, user, {"Origin": ORIGIN})
     await _register_passkey(owner, registration_result, 1)
-    original = provider.async_list_credentials_meta(user)
+    original = provider.async_list_credentials(user)
     other_user = await hass.auth.async_create_user("Bob")
     client = await _connect_user(hass, aiohttp_client, other_user, {"Origin": ORIGIN})
 
@@ -665,7 +742,7 @@ async def test_list_and_modify_only_own_passkeys(
 
     assert not response["success"]
     assert response["error"]["code"] == "credential_not_found"
-    assert provider.async_list_credentials_meta(user) == original
+    assert provider.async_list_credentials(user) == original
     assert other_user.credentials == []
 
 
@@ -722,8 +799,7 @@ async def test_delete_from_own_session_returns_result_before_disconnect(
     )
     assert user.credentials == [kept]
     assert [
-        credential.credential_id
-        for credential in provider.async_list_credentials_meta(user)
+        credential.credential_id for credential in provider.async_list_credentials(user)
     ] == ["credential-2"]
     assert (await peer.receive()).type is WSMsgType.CLOSE
     assert (await client.receive()).type is WSMsgType.CLOSE
@@ -762,7 +838,7 @@ async def test_adding_or_removing_a_passkey_requires_a_step_up(
     result = await client.receive_json()
     assert not result["success"]
     assert result["error"]["code"] == "step_up_required"
-    assert len(provider.async_list_credentials_meta(user)) == 1
+    assert len(provider.async_list_credentials(user)) == 1
 
 
 @pytest.mark.parametrize(
