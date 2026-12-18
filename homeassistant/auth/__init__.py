@@ -37,6 +37,7 @@ from .providers import (
     AuthProvider,
     InvalidStepUpError,
     LoginFlow,
+    StepUpAttemptsExceededError,
     auth_provider_from_config,
 )
 
@@ -206,6 +207,9 @@ class AuthManager:
         self._step_ups: dict[str, datetime] = {}
         # User id to the monotonic times of their recent step up attempts.
         self._step_up_attempts: dict[str, deque[float]] = {}
+        # User id to when the step ups of their sessions were ended, and the
+        # session that ended them.
+        self._step_ups_ended: dict[str, tuple[datetime, str | None]] = {}
         self._create_user_lock = asyncio.Lock()
         self._credentials_revoked_listeners: set[
             Callable[[models.Credentials], None]
@@ -339,6 +343,17 @@ class AuthManager:
         )
 
     @callback
+    def async_get_session_step_up_providers(
+        self, refresh_token_id: str | None
+    ) -> list[AuthProvider]:
+        """Return the providers the session can prove its user with again."""
+        if (
+            refresh_token := self.async_get_interactive_refresh_token(refresh_token_id)
+        ) is None:
+            return []
+        return self.async_get_step_up_providers(refresh_token.user)
+
+    @callback
     def async_get_interactive_refresh_token(
         self, refresh_token_id: str | None
     ) -> models.RefreshToken | None:
@@ -383,7 +398,7 @@ class AuthManager:
         while attempts and attempts[0] <= now - STEP_UP_ATTEMPT_WINDOW.total_seconds():
             attempts.popleft()
         if len(attempts) >= STEP_UP_MAX_ATTEMPTS:
-            raise InvalidStepUpError("Too many attempts, try again later.")
+            raise StepUpAttemptsExceededError("Too many attempts, try again later.")
         attempts.append(now)
 
         await provider.async_verify_step_up(user, data, context)
@@ -409,12 +424,30 @@ class AuthManager:
         expires = refresh_token.created_at + STEP_UP_VALIDITY
         if now >= expires:
             return None
+        if (ended := self._step_ups_ended.get(refresh_token.user.id)) is not None and (
+            refresh_token.created_at <= ended[0] and refresh_token.id != ended[1]
+        ):
+            return None
         if (providers := self.async_get_step_up_providers(refresh_token.user)) and (
             refresh_token.credential is None
             or self._async_get_auth_provider(refresh_token.credential) not in providers
         ):
             return None
         return expires
+
+    @callback
+    def async_end_step_ups(
+        self, user: models.User, keep_refresh_token_id: str | None
+    ) -> None:
+        """End the step up windows of the user's sessions, except the one given.
+
+        Once the password changed, proving the old one or having signed in with
+        it must not count any more.
+        """
+        for refresh_token_id in user.refresh_tokens:
+            if refresh_token_id != keep_refresh_token_id:
+                self._step_ups.pop(refresh_token_id, None)
+        self._step_ups_ended[user.id] = (dt_util.utcnow(), keep_refresh_token_id)
 
     @callback
     def async_has_step_up(self, refresh_token_id: str | None) -> bool:
