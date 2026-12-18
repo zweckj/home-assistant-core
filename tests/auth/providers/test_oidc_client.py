@@ -286,6 +286,10 @@ async def test_oauth2_exchange_auth_methods(
             400, {"error": "invalid_grant"}, OidcInvalidGrantError, id="invalid-grant"
         ),
         pytest.param(
+            400, {"error": "invalid_client"}, OidcTokenError, id="invalid-client"
+        ),
+        pytest.param(401, {}, OidcInvalidGrantError, id="rejected-without-code"),
+        pytest.param(
             200, {"access_token": "at", "token_type": "mac"}, OidcTokenError, id="mac"
         ),
         pytest.param(503, {}, OidcTransientError, id="transient"),
@@ -302,12 +306,15 @@ async def test_oauth2_exchange_errors(
     aioclient_mock.post(TOKEN_URL, status=status, json=body)
     client = _oauth2_client(hass)
 
-    with pytest.raises(error):
+    with pytest.raises(error) as err:
         await client.async_exchange_code(
             code="code",
             redirect_uri="https://ha.example.com/cb",
             code_verifier=CODE_VERIFIER,
         )
+
+    # Only a rejected grant may end sessions, so the subclass must not leak.
+    assert type(err.value) is error
 
 
 async def test_oauth2_exchange_refuses_redirects(

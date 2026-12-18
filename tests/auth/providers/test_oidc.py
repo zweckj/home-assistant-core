@@ -764,15 +764,28 @@ async def test_verify_id_token_allows_any_advertised_algorithm_without_a_declara
     assert claims["sub"] == SUBJECT
 
 
-@pytest.mark.parametrize("error", ["invalid_grant", "invalid_client"])
-async def test_token_request_reports_invalid_grant(
-    client: OidcClient, aioclient_mock: AiohttpClientMocker, error: str
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        pytest.param({"error": "invalid_grant"}, OidcInvalidGrantError, id="grant"),
+        pytest.param({}, OidcInvalidGrantError, id="no-error-code"),
+        # An expired client secret must not sign everybody out.
+        pytest.param({"error": "invalid_client"}, OidcTokenError, id="client"),
+    ],
+)
+async def test_token_request_reports_a_rejected_grant(
+    client: OidcClient,
+    aioclient_mock: AiohttpClientMocker,
+    body: dict[str, str],
+    error: type[OidcTokenError],
 ) -> None:
-    """Test a rejected request is reported as permanent."""
-    aioclient_mock.post(TOKEN_URL, status=400, json={"error": error})
+    """Test only a rejected grant is reported as the end of the session."""
+    aioclient_mock.post(TOKEN_URL, status=400, json=body)
 
-    with pytest.raises(OidcInvalidGrantError):
+    with pytest.raises(error) as err:
         await client.async_refresh_token("dead-token")
+
+    assert type(err.value) is error
 
 
 async def test_token_request_reports_invalid_json(

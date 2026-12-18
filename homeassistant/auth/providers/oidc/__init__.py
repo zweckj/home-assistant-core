@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import logging
 import secrets
 import time
-from typing import Any, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 from weakref import WeakValueDictionary
 
 import probatio
@@ -678,11 +678,12 @@ class OidcIdentityProvider(AuthProvider):
             return
 
         data = self.root.data
+        # A child only exists once the root loaded its store.
+        if TYPE_CHECKING:
+            assert data is not None
         if (
-            data is None
-            or (session := data.sessions.get(credential.id)) is None
-            or session.idp_id != self.id
-        ):
+            session := data.sessions.get(credential.id)
+        ) is None or session.idp_id != self.id:
             raise InvalidAuthError("Sign in with the identity provider again")
         if time.time() >= session.revalidate_after:
             raise InvalidAuthError(
