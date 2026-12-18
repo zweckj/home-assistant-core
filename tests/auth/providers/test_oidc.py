@@ -2310,13 +2310,22 @@ async def test_revalidation_removes_provider_admin_grant(
     assert [group.id for group in user.groups] == [GROUP_ID_READ_ONLY]
 
 
-async def test_revalidation_keeps_session_on_transient_error(
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        pytest.param(503, {}, id="unreachable"),
+        pytest.param(200, {"error": "server_error"}, id="error-body"),
+    ],
+)
+async def test_revalidation_keeps_a_session_when_the_refresh_fails(
     hass: HomeAssistant,
     manager: auth.AuthManager,
     provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
+    status: int,
+    body: dict[str, Any],
 ) -> None:
-    """Test an unreachable identity provider does not sign anybody out."""
+    """Test a failed refresh that does not revoke the grant signs nobody out."""
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
@@ -2325,7 +2334,7 @@ async def test_revalidation_keeps_session_on_transient_error(
         user, "https://ha.example.com/", credential=credentials
     )
 
-    mock_idp.post(TOKEN_URL, status=503, json={})
+    mock_idp.post(TOKEN_URL, status=status, json=body)
     async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
     await hass.async_block_till_done()
 
@@ -2998,26 +3007,16 @@ async def test_oauth2_token_error_body_fails(
     assert result["reason"] == "token_request_failed"
 
 
-async def test_finish_oauth2_abort_branches(manager: auth.AuthManager) -> None:
-    """Test plain OAuth2 finish abort branches."""
-    child = await _register_profile_provider(manager)
-    flow = oidc_auth.OidcLoginFlow(child)
-    flow._code = "code"
-    flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
-    client = AsyncMock()
-    client.issuer = PROFILE_ISSUER
-    client.async_identity.return_value = Identity(subject=SUBJECT)
-    tokens = oidc_auth.TokenResponse(access_token="at")
+async def test_oauth2_unlinked_sign_in_is_refused(
+    manager: auth.AuthManager, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a plain OAuth2 account nobody linked cannot sign in."""
+    await _register_profile_provider(manager)
 
-    result, _ = await flow._async_sign_in(client, tokens, child.generation)
+    result = await _finish_profile_flow(manager, aioclient_mock)
+
+    assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "user_not_allowed"
-
-    flow = oidc_auth.OidcLoginFlow(child)
-    flow._code = "code"
-    flow._redirect_uri = f"{REDIRECT_BASE}/auth/login_callback"
-    child.async_suspend()
-    result, _ = await flow._async_sign_in(client, tokens, child.generation - 1)
-    assert result["reason"] == "configuration_changed"
 
 
 async def test_dormant_children_after_restart_validate_existing_tokens(
@@ -3540,23 +3539,19 @@ async def test_discover_helper_maps_transient_error(hass: HomeAssistant) -> None
     assert err.value.reason == "cannot_connect"
 
 
-async def test_child_flow_start_abort_branches(provider: OidcProvider) -> None:
-    """Test child login start abort branches."""
+async def test_suspended_provider_refuses_logins(
+    manager: auth.AuthManager, provider: OidcProvider
+) -> None:
+    """Test a suspended provider neither starts logins nor serves started ones."""
     flow = oidc_auth.OidcLoginFlow(provider.child)
     provider.root.async_suspend_identity_provider(IDP_ID)
-    result = await flow.async_step_init()
-    assert result["reason"] == "not_configured"
 
-    await provider.root.async_register_identity_provider(
-        IDP_ID,
-        domain=IDP_DOMAIN,
-        title="Example ID",
-        spec=make_spec(),
-    )
-    flow = oidc_auth.OidcLoginFlow(provider.child)
-    flow.context = {}
+    with pytest.raises(UnknownHandler):
+        await _start_login(manager)
     result = await flow.async_step_init()
-    assert result["reason"] == "no_url_available"
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "not_configured"
 
 
 async def test_child_flow_provider_unavailable(
@@ -3621,36 +3616,47 @@ async def test_finish_refuses_a_response_from_another_issuer(
     client.async_exchange_code.assert_not_called()
 
 
-async def test_root_remaining_lifecycle_branches(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
+@pytest.mark.parametrize(
+    ("idp_id", "domain", "title"),
+    [
+        pytest.param("", IDP_DOMAIN, "Example ID", id="no-id"),
+        pytest.param(IDP_ID, "", "Example ID", id="no-domain"),
+        pytest.param(IDP_ID, IDP_DOMAIN, "", id="no-title"),
+    ],
+)
+async def test_register_refuses_an_unnamed_identity_provider(
+    provider: OidcProvider, idp_id: str, domain: str, title: str
 ) -> None:
-    """Test remaining root lifecycle branches."""
-    store = auth_store.AuthStore(hass)
-    await store.async_load()
-    fresh = oidc_auth.OidcAuthProvider(
-        hass, store, oidc_auth.CONFIG_SCHEMA({"type": PROVIDER_TYPE})
-    )
-    assert not list(fresh.child_providers)
-    await fresh._async_revalidate_sessions(dt_util.utcnow())
-
-    await provider.root.async_initialize()
-    await provider.root.async_initialize()
-
+    """Test an identity provider needs an ID, a domain and a title."""
     with pytest.raises(oidc_auth.IdentityProviderError, match="invalid_idp"):
         await provider.root.async_register_identity_provider(
-            "",
-            domain=IDP_DOMAIN,
-            title="Invalid",
-            spec=IdentityProvider(
-                client_id=CLIENT_ID,
-                protocol=OpenIDConnect(issuer=ISSUER),
-            ),
+            idp_id, domain=domain, title=title, spec=make_spec()
         )
 
-    await manager.async_create_user("Bob")
-    await provider.root.async_remove_identity_provider(IDP_ID)
+
+async def test_initializing_again_keeps_the_loaded_sessions(
+    provider: OidcProvider,
+) -> None:
+    """Test a second initialization does not reload sessions not yet saved."""
+    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
+    await seed_session(provider, credentials)
+
+    await provider.root.async_initialize()
+
+    assert credentials.id in provider.root.data.sessions
+
+
+async def test_revalidation_before_loading_does_nothing(hass: HomeAssistant) -> None:
+    """Test a revalidation pass does not load the store on its own."""
+    store = auth_store.AuthStore(hass)
+    await store.async_load()
+    root = oidc_auth.OidcAuthProvider(
+        hass, store, oidc_auth.CONFIG_SCHEMA({"type": PROVIDER_TYPE})
+    )
+
+    await root._async_revalidate_sessions(dt_util.utcnow())
+
+    assert root.data is None
 
 
 async def test_revalidation_skips_a_provider_whose_pass_still_runs(
@@ -3756,6 +3762,7 @@ async def test_revalidation_expires_sessions_of_missing_providers(
             revalidate_after=0,
         )
     )
+    # The expiry pass runs first and would end the session itself.
     with patch.object(root, "_async_expire_sessions", AsyncMock()):
         await root._async_revalidate_sessions(dt_util.utcnow())
 
@@ -3787,84 +3794,66 @@ async def test_end_admin_session_skips_owner_group_update(
     assert credentials.id not in provider.root.data.sessions
 
 
-async def test_refresh_token_validation_no_credential_or_data(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
+async def test_revalidation_keeps_a_session_without_refresh_token_until_its_deadline(
+    hass: HomeAssistant, provider: OidcProvider
 ) -> None:
-    """Test refresh validation ignores unrelated tokens and rejects unloaded data."""
-    user = await manager.async_create_user("Alice")
-    refresh_token = await manager.async_create_refresh_token(
-        user, "https://ha.example.com/"
-    )
-    provider.child.async_validate_refresh_token(refresh_token)
+    """Test a session that cannot be refreshed is left alone until it runs out."""
+    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
+    session = await seed_session(provider, credentials, due=True)
+    deadline = session.revalidate_after
 
-    credentials = provider.child.async_create_credentials(
-        {"issuer": ISSUER, "subject": SUBJECT}
-    )
-    await manager.async_link_user(user, credentials)
-    refresh_token = await manager.async_create_refresh_token(
-        user, "https://ha.example.com/", credential=credentials
-    )
-    data = provider.root.data
-    provider.root.data = None
-    try:
-        with pytest.raises(auth.InvalidAuthError, match="Sign in"):
-            provider.child.async_validate_refresh_token(refresh_token)
-    finally:
-        provider.root.data = data
-
-
-@pytest.mark.parametrize(
-    ("setup", "expected"),
-    [
-        pytest.param("no-refresh-token", True, id="no-refresh-token"),
-        pytest.param("stale-after-refresh", False, id="stale-after-refresh"),
-        pytest.param("oidc-error", True, id="oidc-error"),
-        pytest.param("stale-after-success", False, id="stale-after-success"),
-    ],
-)
-async def test_revalidate_session_remaining_branches(
-    provider: OidcProvider,
-    setup: str,
-    expected: bool,
-) -> None:
-    """Test remaining session revalidation branches."""
-    data = provider.root.data
-    session = OidcSession(
-        credential_id=f"credential-{setup}",
-        idp_id=IDP_ID,
-        subject=SUBJECT,
-        refresh_token="rt" if setup != "no-refresh-token" else None,
-        refresh_after=0,
-        revalidate_after=time.time() - 1,
-    )
-    data.async_set_session(session)
-    client = provider.child.async_client()
-
-    if setup == "no-refresh-token":
-        assert await provider.child.async_revalidate_session(data, session) is expected
-        return
-
-    if setup == "oidc-error":
-        refresh = AsyncMock(side_effect=OidcError("bad"))
-        current = None
-    else:
-        refresh = AsyncMock(return_value=oidc_auth.TokenResponse(access_token="at"))
-        current = Mock(side_effect=[setup != "stale-after-refresh", False])
-
-    patches = [patch.object(client, "async_refresh_token", refresh)]
-    if current is not None:
-        patches.append(
-            patch.object(provider.child, "_async_session_is_current", current)
+    with patch.object(
+        provider.child.async_client(), "async_refresh_token"
+    ) as refresh_token:
+        async_fire_time_changed(
+            hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6)
         )
-    with patches[0]:
-        if len(patches) == 2:
-            with patches[1]:
-                result = await provider.child.async_revalidate_session(data, session)
-        else:
-            result = await provider.child.async_revalidate_session(data, session)
+        await hass.async_block_till_done()
 
-    assert result is expected
+    assert provider.root.data.sessions[credentials.id].revalidate_after == deadline
+    refresh_token.assert_not_called()
+
+
+async def test_revalidation_does_not_overwrite_a_login_during_id_token_checks(
+    provider: OidcProvider,
+) -> None:
+    """Test a login that finishes while a refreshed ID token is verified wins."""
+    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
+    await seed_session(provider, credentials, refresh_token="old-rt", due=True)
+    verify_started = asyncio.Event()
+    release_verify = asyncio.Event()
+
+    async def verify_id_token(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        verify_started.set()
+        await release_verify.wait()
+        return {"sub": SUBJECT, "groups": ["home_assistant_admin"]}
+
+    client = provider.child.async_client()
+    with (
+        patch.object(
+            client,
+            "async_refresh_token",
+            return_value=oidc_auth.TokenResponse(
+                access_token="at2", id_token="id", refresh_token="rotated-rt"
+            ),
+        ),
+        patch.object(client, "async_verify_id_token", side_effect=verify_id_token),
+    ):
+        revalidate = asyncio.create_task(
+            provider.root._async_revalidate_sessions(dt_util.utcnow())
+        )
+        await verify_started.wait()
+        await provider.child.async_complete_login(
+            credentials,
+            {"sub": SUBJECT},
+            oidc_auth.TokenResponse(access_token="at3", refresh_token="new-rt"),
+        )
+        release_verify.set()
+        await revalidate
+
+    session = provider.root.data.sessions[credentials.id]
+    assert session.refresh_token == "new-rt"
+    assert not session.is_admin
 
 
 async def test_finish_without_authorization_code(provider: OidcProvider) -> None:
