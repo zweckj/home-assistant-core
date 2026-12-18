@@ -28,7 +28,6 @@ from webauthn.helpers.structs import CredentialDeviceType
 from yarl import URL
 
 from homeassistant.auth import AuthManagerFlowManager
-from homeassistant.auth.const import LOGIN_CALLBACK_PATH
 from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.oidc import OidcAuthProvider
 from homeassistant.auth.providers.oidc.client import OidcTransientError, TokenResponse
@@ -39,12 +38,14 @@ from homeassistant.auth.providers.oidc.spec import (
 )
 from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
 from homeassistant.components.auth import indieauth
+from homeassistant.components.auth.identity_providers import LOGIN_CALLBACK_PATH
 from homeassistant.components.websocket_api import (
     auth as websocket_auth,
     http as websocket_http,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import async_process_ha_core_config
+from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -1123,7 +1124,7 @@ async def _setup_oidc(
 async def _start_oidc_login(client: TestClient) -> str:
     """Start a login flow and return the state parameter sent to the provider."""
     with patch(
-        "homeassistant.auth.providers.oidc.get_url",
+        "homeassistant.components.auth.identity_providers.get_url",
         return_value="https://ha.example.com",
     ):
         resp = await client.post(
@@ -1138,6 +1139,32 @@ async def _start_oidc_login(client: TestClient) -> str:
     step = await resp.json()
     assert step["type"] == "external"
     return URL(step["url"]).query["state"]
+
+
+async def test_oidc_login_aborts_without_a_callback_url(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Test the flow tells why the identity provider can't send the user back."""
+    client = await _setup_oidc(hass, aiohttp_client, aioclient_mock)
+    with patch(
+        "homeassistant.components.auth.identity_providers.get_url",
+        side_effect=NoURLAvailableError,
+    ):
+        resp = await client.post(
+            "/auth/login_flow",
+            json={
+                "client_id": CLIENT_ID,
+                "handler": ["oidc", _OIDC_IDP_ID],
+                "redirect_uri": CLIENT_REDIRECT_URI,
+            },
+        )
+
+    assert resp.status == 200
+    step = await resp.json()
+    assert step["type"] == "abort"
+    assert step["reason"] == "no_url_available"
 
 
 async def test_oidc_callback_resumes_the_flow(
@@ -1471,7 +1498,7 @@ async def test_oidc_callback_rejects_invalid_client_redirect(
     """Test redirect validation happens before the authorization-code exchange."""
     client = await _setup_oidc(hass, aiohttp_client, aioclient_mock)
     with patch(
-        "homeassistant.auth.providers.oidc.get_url",
+        "homeassistant.components.auth.identity_providers.get_url",
         return_value="https://ha.example.com",
     ):
         resp = await client.post(
@@ -1686,17 +1713,15 @@ async def test_oidc_callback_rejects_changed_ip(
     """Test the browser cannot move to another address mid login."""
     client = await _setup_oidc(hass, aiohttp_client, aioclient_mock)
 
-    with patch(
-        "homeassistant.auth.providers.oidc.get_url",
-        return_value="https://ha.example.com",
-    ):
-        result = await hass.auth.login_flow.async_init(
-            ("oidc", _OIDC_IDP_ID),
-            context={
-                "ip_address": ip_address("1.2.3.4"),
-                "redirect_uri": CLIENT_REDIRECT_URI,
-            },
-        )
+    result = await hass.auth.login_flow.async_init(
+        ("oidc", _OIDC_IDP_ID),
+        context={
+            "ip_address": ip_address("1.2.3.4"),
+            "redirect_uri": CLIENT_REDIRECT_URI,
+            "login_callback_url": f"https://ha.example.com{LOGIN_CALLBACK_PATH}",
+            "login_callback_private": True,
+        },
+    )
 
     state = URL(result["url"]).query["state"]
     resp = await client.get(f"{LOGIN_CALLBACK_PATH}?code=the-code&state={state}")

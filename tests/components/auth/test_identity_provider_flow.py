@@ -1,6 +1,7 @@
 """Tests for the identity provider config flow base."""
 
 from collections.abc import Generator, Mapping
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -17,12 +18,16 @@ from pytest_homeassistant.common import (
 
 from homeassistant import data_entry_flow
 from homeassistant.components.auth import (
+    ACCOUNT_OPTIONS,
+    AccountOptions,
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderConfigFlow,
     IdentityProviderError,
     IdentityProviderFlowError,
     IdentityProviderSetup,
     OpenIDConnect,
+    account_options,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigFlowResult
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
@@ -60,6 +65,65 @@ def _identity_provider(
             issuer=ISSUER, scopes=tuple(options.get(CONF_SCOPES, "openid").split())
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param({}, AccountOptions(accounts=AccountPolicy.LINK), id="default"),
+        pytest.param(
+            {"accounts": "link", "admin_group": "admins", "revalidate_interval": 60},
+            AccountOptions(accounts=AccountPolicy.LINK),
+            id="link-ignores-provisioning",
+        ),
+        pytest.param(
+            {"accounts": "provision"},
+            AccountOptions(
+                accounts=AccountPolicy.PROVISION,
+                revalidate_interval=timedelta(minutes=1440),
+            ),
+            id="provision-default",
+        ),
+        pytest.param(
+            {
+                "accounts": "provision",
+                "admin_group": "admins",
+                "revalidate_interval": 60,
+            },
+            AccountOptions(
+                accounts=AccountPolicy.PROVISION,
+                admin_group="admins",
+                revalidate_interval=timedelta(minutes=60),
+            ),
+            id="provision",
+        ),
+    ],
+)
+def test_account_options(options: dict[str, Any], expected: AccountOptions) -> None:
+    """Test the account options map onto the spec fields of their policy."""
+    assert account_options(options) == expected
+
+
+def test_account_options_form_follows_the_engine_bounds() -> None:
+    """Test the form offers the revalidation intervals the engine accepts."""
+    schema = probatio.Schema(ACCOUNT_OPTIONS)
+
+    assert schema({"revalidate_interval": 5.0}) == {
+        "accounts": "link",
+        "revalidate_interval": 5,
+    }
+    with pytest.raises(probatio.Invalid):
+        schema({"revalidate_interval": 4})
+    with pytest.raises(probatio.Invalid):
+        schema({"revalidate_interval": 43201})
+
+
+def test_default_form_asks_for_client_id_and_secret() -> None:
+    """Test brand flows get a required client ID and secret by default."""
+    assert {
+        str(key): isinstance(key, probatio.Required)
+        for key in IdentityProviderConfigFlow.DATA_SCHEMA.schema
+    } == {CONF_CLIENT_ID: True, CONF_CLIENT_SECRET: True}
 
 
 class _Flow(IdentityProviderConfigFlow):
@@ -346,7 +410,10 @@ async def test_reconfigure(
 
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
-    assert result["description_placeholders"] == {CONF_CLIENT_ID: "client-id"}
+    assert result["description_placeholders"] == {
+        CONF_CLIENT_ID: "client-id",
+        "redirect_uris": REDIRECT_URIS,
+    }
     schema = result["data_schema"].schema
     assert get_schema_suggested_value(schema, CONF_CLIENT_ID) == "client-id"
     assert get_schema_suggested_value(schema, CONF_CLIENT_SECRET) is None

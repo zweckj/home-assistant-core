@@ -12,6 +12,7 @@ flow. Brand specific behaviour is limited to resolving the user step input.
 from abc import ABCMeta, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from logging import getLogger
 from typing import Any, override
 
@@ -19,9 +20,14 @@ import probatio
 
 from homeassistant import data_entry_flow
 from homeassistant.auth.providers.oidc import (
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderError,
     async_validate_identity_provider,
+)
+from homeassistant.auth.providers.oidc.const import (
+    MAX_REVALIDATE_INTERVAL,
+    MIN_REVALIDATE_INTERVAL,
 )
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -29,8 +35,19 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.const import CONF_CLIENT_SECRET
+from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .identity_providers import (
     async_get_redirect_uris,
@@ -41,6 +58,64 @@ _LOGGER = getLogger(__name__)
 
 # Validation reasons every flow translates; any other reason is invalid_config.
 _COMMON_ERRORS = frozenset({"cannot_connect", "invalid_discovery"})
+
+CLIENT_ID_SELECTOR = TextSelector(TextSelectorConfig(autocomplete="off"))
+CLIENT_SECRET_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+)
+
+CONF_ACCOUNTS = "accounts"
+CONF_ADMIN_GROUP = "admin_group"
+CONF_REVALIDATE_INTERVAL = "revalidate_interval"
+DEFAULT_REVALIDATE_INTERVAL = 1440
+
+# Options of an integration that can provision users; in minutes, as the form asks.
+ACCOUNT_OPTIONS: Mapping[Any, Any] = {
+    probatio.Required(CONF_ACCOUNTS, default=AccountPolicy.LINK.value): SelectSelector(
+        SelectSelectorConfig(
+            options=[policy.value for policy in AccountPolicy],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key=CONF_ACCOUNTS,
+        )
+    ),
+    probatio.Optional(CONF_ADMIN_GROUP): TextSelector(),
+    probatio.Required(
+        CONF_REVALIDATE_INTERVAL, default=DEFAULT_REVALIDATE_INTERVAL
+    ): probatio.All(
+        NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_REVALIDATE_INTERVAL // 60,
+                max=MAX_REVALIDATE_INTERVAL // 60,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="min",
+            )
+        ),
+        probatio.Coerce(int),
+    ),
+}
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class AccountOptions:
+    """The spec fields that ACCOUNT_OPTIONS set."""
+
+    accounts: AccountPolicy
+    admin_group: str | None = None
+    revalidate_interval: timedelta | None = None
+
+
+def account_options(options: Mapping[str, Any]) -> AccountOptions:
+    """Return the spec fields for ACCOUNT_OPTIONS; linking takes neither of the others."""
+    accounts = AccountPolicy(options.get(CONF_ACCOUNTS, AccountPolicy.LINK))
+    if accounts is not AccountPolicy.PROVISION:
+        return AccountOptions(accounts=accounts)
+    return AccountOptions(
+        accounts=accounts,
+        admin_group=options.get(CONF_ADMIN_GROUP) or None,
+        revalidate_interval=timedelta(
+            minutes=options.get(CONF_REVALIDATE_INTERVAL, DEFAULT_REVALIDATE_INTERVAL)
+        ),
+    )
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -95,7 +170,8 @@ def _errors_from_reason(
 class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     """Config flow for an identity provider integration.
 
-    Set TITLE and DATA_SCHEMA and assign `identity_provider`. The user and
+    Set TITLE and assign `identity_provider`; the form asks for the client ID
+    and secret unless DATA_SCHEMA says otherwise. The user and
     reconfigure steps store the form input as entry data. Override
     `async_resolve_setup` when the entry title, unique ID or data have to be
     derived from the input, for example through discovery.
@@ -104,7 +180,12 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     # Title of entries created by the default `async_resolve_setup`.
     TITLE: str
     # Form of the user step, also used by the reconfigure step by default.
-    DATA_SCHEMA: probatio.Schema
+    DATA_SCHEMA: probatio.Schema = probatio.Schema(
+        {
+            probatio.Required(CONF_CLIENT_ID): CLIENT_ID_SELECTOR,
+            probatio.Required(CONF_CLIENT_SECRET): CLIENT_SECRET_SELECTOR,
+        }
+    )
     # The reconfigure form always asks for the client secret again.
     RECONFIGURE_SCHEMA: probatio.Schema | None = None
     # Options form; without one the entry has no options flow.
@@ -246,7 +327,10 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
             ),
             errors=errors,
             description_placeholders={
-                key: str(entry.data[key]) for key in self.RECONFIGURE_PLACEHOLDERS
+                **{key: str(entry.data[key]) for key in self.RECONFIGURE_PLACEHOLDERS},
+                "redirect_uris": _format_redirect_uris(
+                    async_get_redirect_uris(self.hass)
+                ),
             },
         )
 
