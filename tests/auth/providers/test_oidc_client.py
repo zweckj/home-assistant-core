@@ -1,7 +1,5 @@
 """Test the OIDC protocol clients."""
 
-from typing import Any
-
 import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 
@@ -14,20 +12,11 @@ from homeassistant.auth.providers.oidc.client import (
 from homeassistant.auth.providers.oidc.const import MAX_RESPONSE_BYTES
 from homeassistant.core import HomeAssistant
 
+from tests.components.auth.common import discovery_document
+
 ISSUER = "https://idp.example.com"
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
 CLIENT_ID = "home-assistant"
-
-
-def discovery_document(**overrides: Any) -> dict[str, Any]:
-    """Return a discovery document."""
-    return {
-        "issuer": ISSUER,
-        "authorization_endpoint": f"{ISSUER}/authorize",
-        "token_endpoint": f"{ISSUER}/token",
-        "jwks_uri": f"{ISSUER}/jwks",
-        "id_token_signing_alg_values_supported": ["RS256"],
-    } | overrides
 
 
 async def test_async_discover_does_not_compare_issuer(
@@ -35,7 +24,8 @@ async def test_async_discover_does_not_compare_issuer(
 ) -> None:
     """Test standalone discovery validates metadata without issuer binding."""
     aioclient_mock.get(
-        DISCOVERY_URL, json=discovery_document(issuer="https://other.example.com")
+        DISCOVERY_URL,
+        json=discovery_document(ISSUER, issuer="https://other.example.com"),
     )
 
     metadata = await async_discover(hass, DISCOVERY_URL)
@@ -91,7 +81,7 @@ async def test_authorization_issuer_accepted(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            authorization_response_iss_parameter_supported=supported
+            ISSUER, authorization_response_iss_parameter_supported=supported
         ),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
@@ -116,7 +106,7 @@ async def test_authorization_issuer_refused(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            authorization_response_iss_parameter_supported=supported
+            ISSUER, authorization_response_iss_parameter_supported=supported
         ),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)

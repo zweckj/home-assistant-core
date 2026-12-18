@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import jwt
-from jwt.algorithms import ECAlgorithm, RSAAlgorithm
+from jwt.algorithms import ECAlgorithm
 import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 from yarl import URL
@@ -43,13 +43,19 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, UnknownHandler
 from homeassistant.util import dt as dt_util
 
+from tests.components.auth.common import (
+    KEY_ID,
+    SUBJECT,
+    discovery_document,
+    jwk,
+    make_id_token,
+)
+
 ISSUER = "https://idp.example.com"
 CLIENT_ID = "home-assistant"
-KEY_ID = "test-key"
 REDIRECT_BASE = "https://ha.example.com"
 LOGIN_CALLBACK_URL = f"{REDIRECT_BASE}/auth/login_callback"
 REDIRECT_URI = f"{REDIRECT_BASE}/auth/login_callback"
-SUBJECT = "user-1234"
 IDP_ID = "test-idp"
 IDP_DOMAIN = "openid_connect"
 
@@ -84,65 +90,11 @@ class OidcProvider:
     child: oidc_auth.OidcIdentityProvider
 
 
-@pytest.fixture(scope="module")
-def signing_key() -> rsa.RSAPrivateKey:
-    """Return an RSA key to sign ID tokens with."""
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-
-@pytest.fixture(scope="module")
-def jwks(signing_key: rsa.RSAPrivateKey) -> dict[str, Any]:
-    """Return the key set of the identity provider."""
-    key = json.loads(RSAAlgorithm.to_jwk(signing_key.public_key()))
-    key |= {"kid": KEY_ID, "alg": "RS256", "use": "sig"}
-    return {"keys": [key]}
-
-
-def discovery_document(**overrides: Any) -> dict[str, Any]:
-    """Return a discovery document for the identity provider."""
-    return {
-        "issuer": ISSUER,
-        "authorization_endpoint": f"{ISSUER}/authorize",
-        "token_endpoint": TOKEN_URL,
-        "jwks_uri": JWKS_URL,
-        "id_token_signing_alg_values_supported": ["RS256"],
-    } | overrides
-
-
-def make_id_token(
-    signing_key: rsa.RSAPrivateKey,
-    *,
-    key_id: str = KEY_ID,
-    algorithm: str = "RS256",
-    key: Any = None,
-    **overrides: Any,
-) -> str:
-    """Return a signed ID token."""
-    now = int(time.time())
-    claims: dict[str, Any] = {
-        "iss": ISSUER,
-        "sub": SUBJECT,
-        "aud": CLIENT_ID,
-        "exp": now + 3600,
-        "iat": now,
-        "preferred_username": "alice",
-        "name": "Alice",
-    } | overrides
-    return jwt.encode(
-        {k: v for k, v in claims.items() if v is not None},
-        key if key is not None else signing_key,
-        algorithm=algorithm,
-        headers={"kid": key_id} if key_id else None,
-    )
-
-
 @pytest.fixture
-def mock_idp(
-    aioclient_mock: AiohttpClientMocker, jwks: dict[str, Any]
-) -> AiohttpClientMocker:
+def mock_idp(aioclient_mock: AiohttpClientMocker) -> AiohttpClientMocker:
     """Mock the discovery document and key set of the identity provider."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document())
-    aioclient_mock.get(JWKS_URL, json=jwks)
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
     return aioclient_mock
 
 
@@ -185,7 +137,8 @@ async def test_discovery_rejects_issuer_mismatch(
 ) -> None:
     """Test a discovery document served for another issuer is refused."""
     aioclient_mock.get(
-        DISCOVERY_URL, json=discovery_document(issuer="https://evil.example.com")
+        DISCOVERY_URL,
+        json=discovery_document(ISSUER, issuer="https://evil.example.com"),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
@@ -197,7 +150,9 @@ async def test_discovery_rejects_trailing_slash_issuer_mismatch(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """Test issuer identifiers are compared exactly as OIDC requires."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(issuer=f"{ISSUER}/"))
+    aioclient_mock.get(
+        DISCOVERY_URL, json=discovery_document(ISSUER, issuer=f"{ISSUER}/")
+    )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(OidcDiscoveryError, match="does not match"):
@@ -220,7 +175,7 @@ async def test_discovery_requires_https(
     value: str,
 ) -> None:
     """Test plain http endpoints are refused."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(**{field: value}))
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(OidcDiscoveryError, match="https"):
@@ -242,7 +197,7 @@ async def test_discovery_rejects_ambiguous_endpoints(
     value: str,
 ) -> None:
     """Test endpoints cannot carry credentials or a client-side fragment."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(**{field: value}))
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(OidcDiscoveryError, match="https"):
@@ -253,7 +208,7 @@ async def test_discovery_requires_endpoints(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
     """Test an incomplete discovery document is refused."""
-    document = discovery_document()
+    document = discovery_document(ISSUER)
     del document["token_endpoint"]
     aioclient_mock.get(DISCOVERY_URL, json=document)
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
@@ -267,7 +222,7 @@ async def test_discovery_allows_an_issuer_with_a_trailing_slash(
 ) -> None:
     """Test providers that end their issuer in a slash are usable."""
     issuer = f"{ISSUER}/"
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(issuer=issuer))
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, issuer=issuer))
     client = OidcClient(hass, issuer=issuer, client_id=CLIENT_ID)
 
     metadata = await client.async_metadata()
@@ -281,7 +236,7 @@ async def test_discovery_requires_s256_pkce_when_advertised(
     """Test a provider that only offers plain PKCE is refused."""
     aioclient_mock.get(
         DISCOVERY_URL,
-        json=discovery_document(code_challenge_methods_supported=["plain"]),
+        json=discovery_document(ISSUER, code_challenge_methods_supported=["plain"]),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
@@ -296,7 +251,7 @@ async def test_discovery_rejects_malformed_string_arrays(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            token_endpoint_auth_methods_supported=["client_secret_basic", 1]
+            ISSUER, token_endpoint_auth_methods_supported=["client_secret_basic", 1]
         ),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
@@ -378,7 +333,7 @@ async def test_revocation_posts_the_refresh_token(
     """Test a refresh token is revoked at the advertised endpoint."""
     aioclient_mock.get(
         DISCOVERY_URL,
-        json=discovery_document(revocation_endpoint=f"{ISSUER}/revoke"),
+        json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
     )
     aioclient_mock.post(f"{ISSUER}/revoke")
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
@@ -402,12 +357,10 @@ async def test_revocation_without_an_endpoint_does_nothing(
     assert not any(call[0] == "POST" for call in aioclient_mock.mock_calls)
 
 
-async def test_verify_id_token(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
-) -> None:
+async def test_verify_id_token(client: OidcClient) -> None:
     """Test a valid ID token is accepted."""
     claims = await client.async_verify_id_token(
-        make_id_token(signing_key, nonce="the-nonce"), nonce="the-nonce"
+        make_id_token(ISSUER, CLIENT_ID, nonce="the-nonce"), nonce="the-nonce"
     )
 
     assert claims["sub"] == SUBJECT
@@ -426,13 +379,14 @@ async def test_verify_id_token(
 )
 async def test_verify_id_token_rejects_bad_claims(
     client: OidcClient,
-    signing_key: rsa.RSAPrivateKey,
     overrides: dict[str, Any],
     match: str,
 ) -> None:
     """Test ID tokens with unusable registered claims are refused."""
     with pytest.raises(OidcIdTokenError, match=match):
-        await client.async_verify_id_token(make_id_token(signing_key, **overrides))
+        await client.async_verify_id_token(
+            make_id_token(ISSUER, CLIENT_ID, **overrides)
+        )
 
 
 async def test_verify_id_token_rejects_foreign_signature(client: OidcClient) -> None:
@@ -440,7 +394,9 @@ async def test_verify_id_token_rejects_foreign_signature(client: OidcClient) -> 
     other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     with pytest.raises(OidcIdTokenError):
-        await client.async_verify_id_token(make_id_token(other_key, key=other_key))
+        await client.async_verify_id_token(
+            make_id_token(ISSUER, CLIENT_ID, key=other_key)
+        )
 
 
 async def test_verify_id_token_rejects_symmetric_algorithm(
@@ -482,13 +438,11 @@ async def test_verify_id_token_rejects_unsigned_token(client: OidcClient) -> Non
         await client.async_verify_id_token(token)
 
 
-async def test_verify_id_token_rejects_nonce_mismatch(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
-) -> None:
+async def test_verify_id_token_rejects_nonce_mismatch(client: OidcClient) -> None:
     """Test an ID token minted for another login attempt is refused."""
     with pytest.raises(OidcIdTokenError, match="nonce"):
         await client.async_verify_id_token(
-            make_id_token(signing_key, nonce="other"), nonce="expected"
+            make_id_token(ISSUER, CLIENT_ID, nonce="other"), nonce="expected"
         )
 
 
@@ -498,104 +452,96 @@ def expected_at_hash(access_token: str) -> str:
     return base64.urlsafe_b64encode(digest[:16]).decode("ascii").rstrip("=")
 
 
-async def test_verify_id_token_accepts_matching_at_hash(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
-) -> None:
+async def test_verify_id_token_accepts_matching_at_hash(client: OidcClient) -> None:
     """Test an ID token bound to the access token it came with is accepted."""
     claims = await client.async_verify_id_token(
-        make_id_token(signing_key, at_hash=expected_at_hash("the-access-token")),
+        make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("the-access-token")),
         access_token="the-access-token",
     )
 
     assert claims["sub"] == SUBJECT
 
 
-async def test_verify_id_token_rejects_foreign_at_hash(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
-) -> None:
+async def test_verify_id_token_rejects_foreign_at_hash(client: OidcClient) -> None:
     """Test an ID token issued for a different access token is refused."""
     with pytest.raises(OidcIdTokenError, match="at_hash"):
         await client.async_verify_id_token(
-            make_id_token(signing_key, at_hash=expected_at_hash("another-token")),
+            make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("another-token")),
             access_token="the-access-token",
         )
 
 
 async def test_verify_id_token_rejects_non_ascii_access_token(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
+    client: OidcClient,
 ) -> None:
     """Test a non-ASCII access token fails the binding instead of crashing."""
     with pytest.raises(OidcIdTokenError, match="at_hash"):
         await client.async_verify_id_token(
-            make_id_token(signing_key, at_hash="unused"),
+            make_id_token(ISSUER, CLIENT_ID, at_hash="unused"),
             access_token="non-ascii-\u00e9",
         )
 
 
-async def test_verify_id_token_without_at_hash(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
-) -> None:
+async def test_verify_id_token_without_at_hash(client: OidcClient) -> None:
     """Test at_hash stays optional, as the code flow allows."""
     claims = await client.async_verify_id_token(
-        make_id_token(signing_key), access_token="the-access-token"
+        make_id_token(ISSUER, CLIENT_ID), access_token="the-access-token"
     )
 
     assert claims["sub"] == SUBJECT
 
 
 async def test_verify_id_token_at_hash_needs_the_access_token(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
+    client: OidcClient,
 ) -> None:
     """Test at_hash is skipped when there is no access token to compare with."""
     claims = await client.async_verify_id_token(
-        make_id_token(signing_key, at_hash=expected_at_hash("the-access-token"))
+        make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("the-access-token"))
     )
 
     assert claims["sub"] == SUBJECT
 
 
 async def test_verify_id_token_rejects_foreign_authorized_party(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
+    client: OidcClient,
 ) -> None:
     """Test an ID token authorized for another client is refused."""
     with pytest.raises(OidcIdTokenError, match="azp"):
         await client.async_verify_id_token(
-            make_id_token(signing_key, azp="another-client")
+            make_id_token(ISSUER, CLIENT_ID, azp="another-client")
         )
 
 
 async def test_verify_id_token_requires_azp_for_multiple_audiences(
-    client: OidcClient, signing_key: rsa.RSAPrivateKey
+    client: OidcClient,
 ) -> None:
     """Test a multi audience ID token without an azp claim is refused."""
     with pytest.raises(OidcIdTokenError, match="azp"):
         await client.async_verify_id_token(
-            make_id_token(signing_key, aud=[CLIENT_ID, "another-client"])
+            make_id_token(ISSUER, CLIENT_ID, aud=[CLIENT_ID, "another-client"])
         )
 
 
 async def test_verify_id_token_refetches_rotated_keys(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
 ) -> None:
     """Test an unknown key id makes the key set be fetched again."""
-    stale = {"keys": [jwks["keys"][0] | {"kid": "retired-key"}]}
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document())
+    stale = {"keys": [jwk(kid="retired-key")]}
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
     aioclient_mock.get(JWKS_URL, json=stale)
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(OidcIdTokenError, match="No key"):
-        await client.async_verify_id_token(make_id_token(signing_key))
+        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
     aioclient_mock.clear_requests()
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document())
-    aioclient_mock.get(JWKS_URL, json=jwks)
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
 
     # The cooldown keeps a bogus key id from hammering the identity provider.
     with patch("homeassistant.auth.providers.oidc.client.JWKS_REFETCH_COOLDOWN", 0):
-        claims = await client.async_verify_id_token(make_id_token(signing_key))
+        claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
     assert claims["sub"] == SUBJECT
 
@@ -603,24 +549,14 @@ async def test_verify_id_token_refetches_rotated_keys(
 async def test_verify_id_token_rejects_malformed_jwks(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a non-object key set is reported as an OIDC validation error."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document())
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
     aioclient_mock.get(JWKS_URL, json=[])
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(OidcIdTokenError, match="key set"):
-        await client.async_verify_id_token(make_id_token(signing_key))
-
-
-def _jwk(signing_key: rsa.RSAPrivateKey, **overrides: Any) -> dict[str, Any]:
-    """Return the provider's public key with adjusted JWK metadata."""
-    key = json.loads(RSAAlgorithm.to_jwk(signing_key.public_key()))
-    key |= {"kid": KEY_ID, "alg": "RS256", "use": "sig"}
-    return {
-        name: value for name, value in (key | overrides).items() if value is not None
-    }
+        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
 
 def _client_with_jwk(
@@ -630,7 +566,7 @@ def _client_with_jwk(
     **discovery: Any,
 ) -> OidcClient:
     """Return a client whose provider publishes exactly this key."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(**discovery))
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **discovery))
     aioclient_mock.get(JWKS_URL, json={"keys": [jwk]})
     return OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
 
@@ -649,15 +585,14 @@ def _client_with_jwk(
 async def test_verify_id_token_rejects_a_key_not_published_for_signing(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
     metadata: dict[str, Any],
     match: str,
 ) -> None:
     """Test a key the issuer did not publish for verifying is not trusted."""
-    client = _client_with_jwk(hass, aioclient_mock, _jwk(signing_key, **metadata))
+    client = _client_with_jwk(hass, aioclient_mock, jwk(**metadata))
 
     with pytest.raises(OidcIdTokenError, match=match):
-        await client.async_verify_id_token(make_id_token(signing_key))
+        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
 
 @pytest.mark.parametrize(
@@ -668,13 +603,12 @@ async def test_verify_id_token_rejects_a_key_not_published_for_signing(
 async def test_verify_id_token_accepts_a_signing_key(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
     metadata: dict[str, Any],
 ) -> None:
     """Test optional JWK metadata staying absent keeps normal providers working."""
-    client = _client_with_jwk(hass, aioclient_mock, _jwk(signing_key, **metadata))
+    client = _client_with_jwk(hass, aioclient_mock, jwk(**metadata))
 
-    claims = await client.async_verify_id_token(make_id_token(signing_key))
+    claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
     assert claims["sub"] == SUBJECT
 
@@ -682,7 +616,6 @@ async def test_verify_id_token_accepts_a_signing_key(
 async def test_verify_id_token_rejects_a_key_of_another_type(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a published key that can't verify the token's algorithm is refused."""
     ec_key = json.loads(
@@ -693,43 +626,41 @@ async def test_verify_id_token_rejects_a_key_of_another_type(
     )
 
     with pytest.raises(OidcIdTokenError, match="does not fit"):
-        await client.async_verify_id_token(make_id_token(signing_key))
+        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
 
 async def test_verify_id_token_binds_the_algorithm_the_key_declares(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a key declaring one algorithm cannot verify another."""
     client = _client_with_jwk(
         hass,
         aioclient_mock,
-        _jwk(signing_key, alg="RS256"),
+        jwk(alg="RS256"),
         id_token_signing_alg_values_supported=["RS256", "RS512"],
     )
 
     with pytest.raises(OidcIdTokenError):
         await client.async_verify_id_token(
-            make_id_token(signing_key, algorithm="RS512")
+            make_id_token(ISSUER, CLIENT_ID, algorithm="RS512")
         )
 
 
 async def test_verify_id_token_allows_any_advertised_algorithm_without_a_declaration(
     hass: HomeAssistant,
     aioclient_mock: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a key that declares no algorithm is not pinned to a guessed one."""
     client = _client_with_jwk(
         hass,
         aioclient_mock,
-        _jwk(signing_key, alg=None),
+        jwk(alg=None),
         id_token_signing_alg_values_supported=["RS256", "RS512"],
     )
 
     claims = await client.async_verify_id_token(
-        make_id_token(signing_key, algorithm="RS512")
+        make_id_token(ISSUER, CLIENT_ID, algorithm="RS512")
     )
 
     assert claims["sub"] == SUBJECT
@@ -797,7 +728,7 @@ async def test_token_request_uses_post_auth_when_advertised(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            token_endpoint_auth_methods_supported=["client_secret_post"]
+            ISSUER, token_endpoint_auth_methods_supported=["client_secret_post"]
         ),
     )
     aioclient_mock.post(TOKEN_URL, json={"access_token": "at", "token_type": "Bearer"})
@@ -819,7 +750,7 @@ async def test_token_request_rejects_unsupported_client_auth(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            token_endpoint_auth_methods_supported=["private_key_jwt"]
+            ISSUER, token_endpoint_auth_methods_supported=["private_key_jwt"]
         ),
     )
     aioclient_mock.post(TOKEN_URL, json={"access_token": "at", "token_type": "Bearer"})
@@ -835,13 +766,57 @@ async def test_token_request_rejects_unsupported_client_auth(
     assert not any(call[0] == "POST" for call in aioclient_mock.mock_calls)
 
 
+async def _start_login(
+    manager: auth.AuthManager, *, link_user: bool = False
+) -> AuthFlowResult:
+    """Start a login at the identity provider and return its external step."""
+    return await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+            "link_user": link_user,
+        },
+    )
+
+
+async def _complete_login(
+    manager: auth.AuthManager,
+    aioclient_mock: AiohttpClientMocker,
+    result: AuthFlowResult,
+    *,
+    token_response: dict[str, Any] | None = None,
+    **id_token_claims: Any,
+) -> AuthFlowResult:
+    """Return to a started login with the identity provider's tokens."""
+    if token_response is None:
+        token_response = {
+            "access_token": "at",
+            "token_type": "Bearer",
+            "refresh_token": "rt",
+            "id_token": make_id_token(
+                ISSUER,
+                CLIENT_ID,
+                nonce=URL(result["url"]).query["nonce"],
+                at_hash=expected_at_hash("at"),
+                **id_token_claims,
+            ),
+        }
+    aioclient_mock.post(TOKEN_URL, json=token_response)
+    result = await manager.login_flow.async_configure(
+        result["flow_id"], {"code": "the-code"}
+    )
+    assert result["type"] is FlowResultType.EXTERNAL_STEP_DONE
+    return await manager.login_flow.async_configure(result["flow_id"])
+
+
 async def test_login_flow(
     hass: HomeAssistant,
     manager: auth.AuthManager,
     provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
 ) -> None:
     """Test a full login signs a linked identity in to its user."""
     user = await manager.async_create_user("Alice")
@@ -850,15 +825,7 @@ async def test_login_flow(
         provider.child.async_create_credentials({"issuer": ISSUER, "subject": SUBJECT}),
     )
     revoke_token = AsyncMock()
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
+    result = await _start_login(manager)
 
     assert result["type"] is FlowResultType.EXTERNAL_STEP
     query = URL(result["url"]).query
@@ -866,25 +833,8 @@ async def test_login_flow(
     assert query["code_challenge_method"] == "S256"
     assert query["redirect_uri"] == f"{REDIRECT_BASE}/auth/login_callback"
 
-    mock_idp.post(
-        TOKEN_URL,
-        json={
-            "access_token": "at",
-            "token_type": "Bearer",
-            "refresh_token": "rt",
-            "id_token": make_id_token(
-                signing_key, nonce=query["nonce"], at_hash=expected_at_hash("at")
-            ),
-        },
-    )
-
-    result = await manager.login_flow.async_configure(
-        result["flow_id"], {"code": "the-code"}
-    )
-    assert result["type"] is FlowResultType.EXTERNAL_STEP_DONE
-
     with patch.object(OidcClient, "async_revoke_token", revoke_token):
-        result = await manager.login_flow.async_configure(result["flow_id"])
+        result = await _complete_login(manager, mock_idp, result)
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
     credentials = result["result"]
@@ -915,15 +865,7 @@ async def test_login_flow_aborts_when_configuration_changes(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test a code from the old issuer is never sent to a replacement issuer."""
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
+    result = await _start_login(manager)
 
     other_issuer = "https://other-idp.example.com"
     await provider.root.async_register_identity_provider(
@@ -934,22 +876,14 @@ async def test_login_flow_aborts_when_configuration_changes(
     )
     mock_idp.get(
         f"{other_issuer}/.well-known/openid-configuration",
-        json=discovery_document(
-            issuer=other_issuer,
-            authorization_endpoint=f"{other_issuer}/authorize",
-            token_endpoint=f"{other_issuer}/token",
-            jwks_uri=f"{other_issuer}/jwks",
-        ),
+        json=discovery_document(other_issuer),
     )
     mock_idp.post(
         f"{other_issuer}/token",
         json={"access_token": "at", "token_type": "Bearer"},
     )
 
-    result = await manager.login_flow.async_configure(
-        result["flow_id"], {"code": "code-from-the-old-provider"}
-    )
-    result = await manager.login_flow.async_configure(result["flow_id"])
+    result = await _complete_login(manager, mock_idp, result)
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "configuration_changed"
@@ -963,18 +897,9 @@ async def test_login_flow_does_not_commit_after_configuration_changes(
     manager: auth.AuthManager,
     provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a configuration change wins over an in-flight token exchange."""
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
+    result = await _start_login(manager)
 
     nonce = URL(result["url"]).query["nonce"]
     result = await manager.login_flow.async_configure(
@@ -988,7 +913,7 @@ async def test_login_flow_does_not_commit_after_configuration_changes(
         await release_exchange.wait()
         return TokenResponse(
             access_token="at",
-            id_token=make_id_token(signing_key, nonce=nonce),
+            id_token=make_id_token(ISSUER, CLIENT_ID, nonce=nonce),
             refresh_token="rt",
         )
 
@@ -1017,19 +942,10 @@ async def test_login_flow_aborts_on_provider_error(
     hass: HomeAssistant,
     manager: auth.AuthManager,
     provider: OidcProvider,
-    signing_key: rsa.RSAPrivateKey,
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test an error from the identity provider does not sign anybody in."""
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
+    result = await _start_login(manager)
 
     result = await manager.login_flow.async_configure(
         result["flow_id"], {"error": "access_denied"}
@@ -1047,166 +963,52 @@ async def test_login_flow_revokes_refresh_token_after_abort(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test an unadopted refresh token is revoked when login aborts."""
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
-    client = provider.child.async_client()
-    with (
-        patch.object(
-            client,
-            "async_exchange_code",
-            return_value=TokenResponse(access_token="at", refresh_token="unadopted-rt"),
-        ),
-        patch.object(client, "async_revoke_token") as revoke_token,
-    ):
-        result = await manager.login_flow.async_configure(
-            result["flow_id"], {"code": "the-code"}
+    result = await _start_login(manager)
+    with patch.object(OidcClient, "async_revoke_token") as revoke_token:
+        result = await _complete_login(
+            manager,
+            mock_idp,
+            result,
+            token_response={
+                "access_token": "at",
+                "token_type": "Bearer",
+                "refresh_token": "unadopted-rt",
+            },
         )
-        result = await manager.login_flow.async_configure(result["flow_id"])
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "missing_id_token"
     revoke_token.assert_awaited_once_with("unadopted-rt")
 
 
-async def test_login_flow_refuses_an_unlinked_identity(
-    hass: HomeAssistant,
+@pytest.mark.parametrize(
+    ("link_user", "result_type", "reason"),
+    [
+        pytest.param(False, FlowResultType.ABORT, "user_not_allowed", id="sign-in"),
+        pytest.param(True, FlowResultType.CREATE_ENTRY, None, id="link"),
+    ],
+)
+@pytest.mark.usefixtures("provider")
+async def test_login_flow_with_an_unlinked_identity(
     manager: auth.AuthManager,
-    provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
+    link_user: bool,
+    result_type: FlowResultType,
+    reason: str | None,
 ) -> None:
-    """Test an identity that nobody linked cannot sign in."""
-
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
+    """Test an identity that nobody linked can be linked but cannot sign in."""
+    result = await _complete_login(
+        manager, mock_idp, await _start_login(manager, link_user=link_user)
     )
 
-    nonce = URL(result["url"]).query["nonce"]
-    mock_idp.post(
-        TOKEN_URL,
-        json={
-            "access_token": "at",
-            "token_type": "Bearer",
-            "id_token": make_id_token(signing_key, nonce=nonce),
-        },
-    )
-
-    result = await manager.login_flow.async_configure(
-        result["flow_id"], {"code": "the-code"}
-    )
-    result = await manager.login_flow.async_configure(result["flow_id"])
-
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "user_not_allowed"
-
-
-async def test_login_flow_issues_credentials_for_linking(
-    hass: HomeAssistant,
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-) -> None:
-    """Test an unknown identity can still be linked to an existing account."""
-
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-            "link_user": True,
-        },
-    )
-
-    nonce = URL(result["url"]).query["nonce"]
-    mock_idp.post(
-        TOKEN_URL,
-        json={
-            "access_token": "at",
-            "token_type": "Bearer",
-            "id_token": make_id_token(signing_key, nonce=nonce),
-        },
-    )
-
-    result = await manager.login_flow.async_configure(
-        result["flow_id"], {"code": "the-code"}
-    )
-    result = await manager.login_flow.async_configure(result["flow_id"])
-
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    credentials = result["result"]
-    assert credentials.is_new
-
-    existing = await manager.async_create_user("Existing")
-    await manager.async_link_user(existing, credentials)
-
-    assert await manager.async_get_user_by_credentials(credentials) is existing
-
-
-async def _complete_login(
-    manager: auth.AuthManager,
-    mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
-    **id_token_claims: Any,
-) -> AuthFlowResult:
-    """Run a login flow to the end and return its result."""
-    mock_idp.clear_requests()
-    mock_idp.get(DISCOVERY_URL, json=discovery_document())
-    mock_idp.get(JWKS_URL, json=jwks)
-
-    result = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
-
-    mock_idp.post(
-        TOKEN_URL,
-        json={
-            "access_token": "at",
-            "token_type": "Bearer",
-            "refresh_token": "rt",
-            "id_token": make_id_token(
-                signing_key,
-                nonce=URL(result["url"]).query["nonce"],
-                at_hash=expected_at_hash("at"),
-                **id_token_claims,
-            ),
-        },
-    )
-
-    result = await manager.login_flow.async_configure(
-        result["flow_id"], {"code": "the-code"}
-    )
-    return await manager.login_flow.async_configure(result["flow_id"])
+    assert result["type"] is result_type
+    assert result.get("reason") == reason
 
 
 async def test_login_flow_leaves_mfa_to_the_identity_provider(
     hass: HomeAssistant,
     hass_storage: dict[str, Any],
     mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
 ) -> None:
     """Test signing in with a linked identity skips Home Assistant MFA."""
     manager = await auth.auth_manager_from_config(
@@ -1226,7 +1028,7 @@ async def test_login_flow_leaves_mfa_to_the_identity_provider(
     )
     await manager.async_enable_user_mfa(user, "insecure_example", {"pin": "123456"})
 
-    result = await _complete_login(manager, mock_idp, signing_key, jwks)
+    result = await _complete_login(manager, mock_idp, await _start_login(manager))
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
@@ -1235,8 +1037,6 @@ async def test_login_refreshes_the_account_name(
     manager: auth.AuthManager,
     provider: OidcProvider,
     mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
 ) -> None:
     """Test the account name follows the identity provider at every sign-in."""
     await provider.root.async_register_identity_provider(
@@ -1254,7 +1054,7 @@ async def test_login_refreshes_the_account_name(
     )
 
     result = await _complete_login(
-        manager, mock_idp, signing_key, jwks, email="alice@example.org"
+        manager, mock_idp, await _start_login(manager), email="alice@example.org"
     )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -1680,7 +1480,7 @@ async def test_discover_and_validate_identity_provider_helpers(
         )
     assert err.value.reason == "invalid_client_id"
 
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document())
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
     spec = oidc_auth.IdentityProvider(
         client_id=CLIENT_ID, protocol=oidc_auth.OpenIDConnect(issuer=ISSUER)
     )
@@ -1712,19 +1512,10 @@ async def test_remove_identity_provider_suspends_and_reports_locked_users(
     await manager.async_link_user(
         kept, example.async_create_credentials({"username": "kept"})
     )
-    flow = await manager.login_flow.async_init(
-        (PROVIDER_TYPE, IDP_ID),
-        context={
-            "ip_address": ip_address("127.0.0.1"),
-            "redirect_uri": "https://ha.example.com/",
-            "login_callback_url": LOGIN_CALLBACK_URL,
-            "login_callback_private": True,
-        },
-    )
+    flow = await _start_login(manager)
     removed = await provider.root.async_remove_identity_provider(IDP_ID)
     await hass.async_block_till_done()
-    flow = await manager.login_flow.async_configure(flow["flow_id"], {"code": "code"})
-    flow = await manager.login_flow.async_configure(flow["flow_id"])
+    flow = await _complete_login(manager, mock_idp, flow)
 
     assert flow["type"] is FlowResultType.ABORT
     assert flow["reason"] == "configuration_changed"
