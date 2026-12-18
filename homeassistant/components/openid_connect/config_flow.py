@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 import probatio
 
 from homeassistant.components.auth import (
+    CLIENT_ID_SELECTOR,
+    CLIENT_SECRET_SELECTOR,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
@@ -22,10 +24,6 @@ from homeassistant.helpers.selector import (
 
 from .const import CONF_ALLOW_INSECURE_TRANSPORT, CONF_ISSUER, DOMAIN
 from .identity_provider import get_identity_provider
-
-_CLIENT_SECRET_SELECTOR = TextSelector(
-    TextSelectorConfig(type=TextSelectorType.PASSWORD)
-)
 
 
 def _discovery_url(issuer: str) -> str:
@@ -51,8 +49,9 @@ def _data_schema(*, issuer: bool) -> probatio.Schema:
         schema[probatio.Required(CONF_ISSUER)] = TextSelector(
             TextSelectorConfig(type=TextSelectorType.URL)
         )
-    schema[probatio.Required(CONF_CLIENT_ID)] = str
-    schema[probatio.Optional(CONF_CLIENT_SECRET)] = _CLIENT_SECRET_SELECTOR
+    schema[probatio.Required(CONF_CLIENT_ID)] = CLIENT_ID_SELECTOR
+    # Optional, as a public client uses PKCE only.
+    schema[probatio.Optional(CONF_CLIENT_SECRET)] = CLIENT_SECRET_SELECTOR
     return probatio.Schema(schema)
 
 

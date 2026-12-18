@@ -57,6 +57,14 @@ def _identity_provider(
     )
 
 
+def test_default_form_asks_for_client_id_and_secret() -> None:
+    """Test brand flows get a required client ID and secret by default."""
+    assert {
+        str(key): isinstance(key, probatio.Required)
+        for key in IdentityProviderConfigFlow.DATA_SCHEMA.schema
+    } == {CONF_CLIENT_ID: True, CONF_CLIENT_SECRET: True}
+
+
 class _Flow(IdentityProviderConfigFlow):
     """Flow storing the form input as entry data."""
 

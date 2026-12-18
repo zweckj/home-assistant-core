@@ -23,8 +23,13 @@ from homeassistant.auth.providers.oidc import (
     async_validate_identity_provider,
 )
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
-from homeassistant.const import CONF_CLIENT_SECRET
+from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .identity_providers import (
     async_get_redirect_uris,
@@ -35,6 +40,11 @@ _LOGGER = getLogger(__name__)
 
 # Validation reasons every flow translates; any other reason is invalid_config.
 _COMMON_ERRORS = frozenset({"cannot_connect", "invalid_discovery"})
+
+CLIENT_ID_SELECTOR = TextSelector(TextSelectorConfig(autocomplete="off"))
+CLIENT_SECRET_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -89,7 +99,8 @@ def _errors_from_reason(
 class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     """Config flow for an identity provider integration.
 
-    Set TITLE and DATA_SCHEMA and assign `identity_provider`. The user and
+    Set TITLE and assign `identity_provider`; the form asks for the client ID
+    and secret unless DATA_SCHEMA says otherwise. The user and
     reconfigure steps store the form input as entry data. Override
     `async_resolve_setup` when the entry title, unique ID or data have to be
     derived from the input, for example through discovery.
@@ -98,7 +109,12 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     # Title of entries created by the default `async_resolve_setup`.
     TITLE: str
     # Form of the user step, also used by the reconfigure step by default.
-    DATA_SCHEMA: probatio.Schema
+    DATA_SCHEMA: probatio.Schema = probatio.Schema(
+        {
+            probatio.Required(CONF_CLIENT_ID): CLIENT_ID_SELECTOR,
+            probatio.Required(CONF_CLIENT_SECRET): CLIENT_SECRET_SELECTOR,
+        }
+    )
     # The reconfigure form always asks for the client secret again.
     RECONFIGURE_SCHEMA: probatio.Schema | None = None
     # Description placeholders of the user step besides `redirect_uris`.
