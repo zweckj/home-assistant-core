@@ -10,11 +10,6 @@
       'admin_group': None,
       'display_name_claim': 'name',
       'issuer': 'https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0',
-      'required_claims': dict({
-        'tid': dict({
-          'value': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-        }),
-      }),
       'scopes': tuple(
         'openid',
         'profile',
@@ -35,11 +30,6 @@
       'admin_group': 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
       'display_name_claim': 'name',
       'issuer': 'https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0',
-      'required_claims': dict({
-        'tid': dict({
-          'value': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-        }),
-      }),
       'scopes': tuple(
         'openid',
         'profile',

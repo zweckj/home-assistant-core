@@ -3,10 +3,10 @@
 from collections.abc import Mapping
 from typing import Any
 
-from homeassistant.components.auth import AccountPolicy, Equals, IdentityProvider
+from homeassistant.components.auth import AccountPolicy, IdentityProvider
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 
-from .client import CONSUMERS_TENANT_ID, ISSUER, MicrosoftAccountOpenIDConnect
+from .client import ISSUER, MicrosoftAccountOpenIDConnect
 
 
 def get_identity_provider(
@@ -19,7 +19,6 @@ def get_identity_provider(
         client_secret=data[CONF_CLIENT_SECRET],
         protocol=MicrosoftAccountOpenIDConnect(
             issuer=ISSUER,
-            required_claims={"tid": Equals(value=CONSUMERS_TENANT_ID)},
             scopes=("openid", "profile"),
             account_name_claim="preferred_username",
         ),

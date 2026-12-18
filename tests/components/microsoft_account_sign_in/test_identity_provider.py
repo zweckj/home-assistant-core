@@ -143,8 +143,12 @@ async def test_work_or_school_account_is_refused_e2e(
     client, entry = await _async_setup_entry(hass, aiohttp_client)
 
     result = await async_sign_in(
-        client, entry.entry_id, fake, iss=ISSUER, tid=TENANT_ID
+        client,
+        entry.entry_id,
+        fake,
+        iss=f"https://login.microsoftonline.com/{TENANT_ID}/v2.0",
+        tid=TENANT_ID,
     )
 
     assert result["type"] == "abort"
-    assert result["reason"] == "claim_rejected"
+    assert result["reason"] == "invalid_id_token"

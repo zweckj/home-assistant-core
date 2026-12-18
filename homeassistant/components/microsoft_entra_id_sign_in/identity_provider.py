@@ -4,12 +4,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
-from homeassistant.components.auth import (
-    AccountPolicy,
-    Equals,
-    IdentityProvider,
-    OpenIDConnect,
-)
+from homeassistant.components.auth import AccountPolicy, IdentityProvider, OpenIDConnect
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 
 from .const import (
@@ -43,8 +38,8 @@ def get_identity_provider(
         client_id=data[CONF_CLIENT_ID],
         client_secret=data[CONF_CLIENT_SECRET],
         protocol=OpenIDConnect(
+            # The issuer names the tenant, so it admits no other tenant.
             issuer=f"{BASE_URL}/{tenant_id}/v2.0",
-            required_claims={"tid": Equals(value=tenant_id)},
             scopes=scopes,
             account_name_claim="preferred_username",
             username_claim="preferred_username",

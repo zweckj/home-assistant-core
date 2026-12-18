@@ -10,8 +10,6 @@
       'admin_group': None,
       'display_name_claim': 'name',
       'issuer': 'https://accounts.google.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'email',

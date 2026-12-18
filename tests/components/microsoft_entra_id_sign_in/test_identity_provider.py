@@ -160,11 +160,15 @@ async def test_another_tenant_is_refused_e2e(
     client, entry = await _async_setup_entry(hass, aiohttp_client)
 
     result = await async_sign_in(
-        client, entry.entry_id, fake, iss=ISSUER, tid=OTHER_TENANT_ID
+        client,
+        entry.entry_id,
+        fake,
+        iss=f"https://login.microsoftonline.com/{OTHER_TENANT_ID}/v2.0",
+        tid=OTHER_TENANT_ID,
     )
 
     assert result["type"] == "abort"
-    assert result["reason"] == "claim_rejected"
+    assert result["reason"] == "invalid_id_token"
 
 
 @pytest.mark.usefixtures("socket_enabled")
