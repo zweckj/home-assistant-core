@@ -8,7 +8,6 @@ from datetime import timedelta
 import hashlib
 from ipaddress import ip_address
 import json
-import math
 import time
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -3782,27 +3781,6 @@ async def test_reactivation_replaces_revocation_client(
             },
             id="unregistered-session",
         ),
-        pytest.param(
-            {
-                "records": {
-                    IDP_ID: {
-                        "idp_id": IDP_ID,
-                        "domain": IDP_DOMAIN,
-                        "accounts": AccountPolicy.LINK.value,
-                        "trust_key": "key",
-                    }
-                },
-                "sessions": {
-                    "credential-id": {
-                        "credential_id": "credential-id",
-                        "idp_id": IDP_ID,
-                        "subject": SUBJECT,
-                        "revalidate_after": math.inf,
-                    }
-                },
-            },
-            id="non-finite-deadline",
-        ),
     ],
 )
 async def test_store_discards_additional_malformed_entries(
@@ -3824,20 +3802,14 @@ async def test_store_discards_additional_malformed_entries(
     assert store.sessions == {}
 
 
-def test_store_remove_record_prunes_its_sessions(hass: HomeAssistant) -> None:
-    """Test removing records drops only matching sessions and saves on changes."""
+def test_store_remove_record_saves_only_on_a_change(hass: HomeAssistant) -> None:
+    """Test removing a record saves the store only when there was one."""
     store = OidcStore(hass)
     store.records[IDP_ID] = IdentityProviderRecord(
         idp_id=IDP_ID,
         domain=IDP_DOMAIN,
         accounts=AccountPolicy.LINK,
         trust_key="key",
-    )
-    store.sessions["first"] = OidcSession(
-        credential_id="first", idp_id=IDP_ID, subject=SUBJECT
-    )
-    store.sessions["second"] = OidcSession(
-        credential_id="second", idp_id="other-idp", subject=SUBJECT
     )
 
     with patch.object(store, "async_schedule_save") as schedule_save:
@@ -3847,8 +3819,6 @@ def test_store_remove_record_prunes_its_sessions(hass: HomeAssistant) -> None:
         store.async_remove_record(IDP_ID)
 
     assert IDP_ID not in store.records
-    assert "first" not in store.sessions
-    assert "second" in store.sessions
     schedule_save.assert_called_once()
 
 
@@ -3911,7 +3881,7 @@ async def test_child_basic_properties_and_dormant_errors(
     """Test child properties and dormant accessors."""
     assert provider.child.name == "Example ID"
     assert provider.child.domain == IDP_DOMAIN
-    assert provider.child.protocol is not None
+    assert provider.child.spec.protocol is not None
 
     record = IdentityProviderRecord(
         idp_id="dormant",

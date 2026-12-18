@@ -507,7 +507,8 @@ class OidcIdentityProvider(AuthProvider):
         self._title: str | None = None
         self._spec: IdentityProvider | None = None
         self._client: IdentityClient | None = None
-        self._revocation_client: IdentityClient | None = None
+        # The last active client, kept after suspension to revoke tokens.
+        self.revocation_client: IdentityClient | None = None
         self.generation = 0
         self._pending_credentials: WeakValueDictionary[tuple[str, str], Credentials] = (
             WeakValueDictionary()
@@ -531,11 +532,6 @@ class OidcIdentityProvider(AuthProvider):
         if self._spec is None:
             raise OidcError("The identity provider is dormant")
         return self._spec
-
-    @property
-    def protocol(self) -> ProtocolSpec | None:
-        """Return the runtime protocol spec."""
-        return self._spec.protocol if self._spec is not None else None
 
     @property
     @override
@@ -563,7 +559,7 @@ class OidcIdentityProvider(AuthProvider):
         self._title = title
         self._spec = spec
         self._client = client
-        self._revocation_client = client
+        self.revocation_client = client
         self.generation += 1
         self._pending_credentials.clear()
 
@@ -574,11 +570,6 @@ class OidcIdentityProvider(AuthProvider):
         self._client = None
         self.generation += 1
         self._pending_credentials.clear()
-
-    @property
-    def revocation_client(self) -> IdentityClient | None:
-        """Return the last active client, if available, for token revocation."""
-        return self._revocation_client
 
     @callback
     @override
@@ -676,14 +667,9 @@ class OidcIdentityProvider(AuthProvider):
             data = await self.root.async_get_data()
             if (session := data.sessions.get(credentials.id)) is None:
                 return
-            client = self._revocation_client
+            client = self.revocation_client
             await self.root.async_end_sessions([session])
-
-        if session.refresh_token and client is not None:
-            self.hass.async_create_task(
-                client.async_revoke_token(session.refresh_token),
-                "Revoke removed OIDC session",
-            )
+        _revoke_refresh_tokens(self.hass, client, [session])
 
     @callback
     @override
@@ -802,10 +788,11 @@ class OidcIdentityProvider(AuthProvider):
         """Drop sessions of logins whose authorization code was never used."""
         now = time.time()
         for credential_id, unclaimed in list(self._unclaimed.items()):
-            if unclaimed.credentials.is_new and now < unclaimed.deadline:
+            still_unclaimed = unclaimed.credentials.is_new
+            if still_unclaimed and now < unclaimed.deadline:
                 continue
             del self._unclaimed[credential_id]
-            if unclaimed.credentials.is_new:
+            if still_unclaimed:
                 await self._async_remove_credentials_session(unclaimed.credentials)
 
     async def _async_user_for_credential(self, credential_id: str) -> User | None:
@@ -923,9 +910,7 @@ class OidcIdentityProvider(AuthProvider):
                         "Refreshed ID token no longer matches the OIDC session"
                     )
                     return True
-                await self._async_apply_refreshed_groups(
-                    data, protocol, session, claims
-                )
+                await self._async_apply_refreshed_groups(protocol, session, claims)
             interval = spec.revalidate_interval or timedelta(
                 seconds=DEFAULT_REVALIDATE_INTERVAL
             )
@@ -935,7 +920,6 @@ class OidcIdentityProvider(AuthProvider):
 
     async def _async_apply_refreshed_groups(
         self,
-        data: OidcStore,
         protocol: OpenIDConnect,
         session: OidcSession,
         claims: Mapping[str, Any],
@@ -949,9 +933,8 @@ class OidcIdentityProvider(AuthProvider):
             granted_by_provider=session.is_admin,
             grants_admin=grants_admin,
         )
-        if session.is_admin != grants_admin:
-            session.is_admin = grants_admin
-            data.async_set_session(session)
+        # The caller stores the session.
+        session.is_admin = grants_admin
 
 
 class OidcRootLoginFlow(LoginFlow[OidcAuthProvider]):
