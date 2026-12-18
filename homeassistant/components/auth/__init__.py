@@ -149,17 +149,22 @@ from homeassistant.auth.models import (
     Credentials,
     User,
 )
-from homeassistant.auth.providers import AuthProvider, InvalidStepUpError
+from homeassistant.auth.providers import (
+    AuthProvider,
+    InvalidStepUpError,
+    StepUpAttemptsExceededError,
+)
 from homeassistant.components import websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.http.auth_util import async_user_not_allowed_do_auth
-from homeassistant.components.http.ban import log_invalid_auth
+from homeassistant.components.http.ban import log_invalid_auth, process_wrong_login
 from homeassistant.components.http.const import MAX_UNAUTHENTICATED_BODY_SIZE
 from homeassistant.components.http.data_validator import RequestDataValidator
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2AuthorizeCallbackView
+from homeassistant.helpers.http import current_request
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
@@ -746,7 +751,7 @@ def _async_step_up_provider(
     """Return the provider to step up with, reporting back when there is none."""
     if (
         provider := hass.auth.get_auth_provider(*msg["handler"])
-    ) in hass.auth.async_get_step_up_providers(connection.user):
+    ) in hass.auth.async_get_session_step_up_providers(connection.refresh_token_id):
         return provider
     connection.send_error(
         msg["id"], "invalid_provider", "Provider cannot verify this user"
@@ -795,7 +800,13 @@ async def websocket_step_up(
         await hass.auth.async_step_up(
             connection.refresh_token_id, provider, msg["data"], AuthFlowContext()
         )
+    except StepUpAttemptsExceededError as err:
+        connection.send_error(msg["id"], "too_many_attempts", str(err))
+        return
     except InvalidStepUpError as err:
+        # A wrong proof is a wrong password, possibly from a stolen session.
+        if (request := current_request.get()) is not None:
+            await process_wrong_login(request)
         connection.send_error(msg["id"], "invalid_step_up", str(err))
         return
 
@@ -809,10 +820,6 @@ def websocket_step_up_status(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Return until when the session may make sensitive changes, and how to step up."""
-    can_step_up = (
-        hass.auth.async_get_interactive_refresh_token(connection.refresh_token_id)
-        is not None
-    )
     connection.send_result(
         msg["id"],
         {
@@ -821,10 +828,10 @@ def websocket_step_up_status(
             ),
             "handlers": [
                 [provider.type, provider.id]
-                for provider in hass.auth.async_get_step_up_providers(connection.user)
-            ]
-            if can_step_up
-            else [],
+                for provider in hass.auth.async_get_session_step_up_providers(
+                    connection.refresh_token_id
+                )
+            ],
         },
     )
 
@@ -978,5 +985,10 @@ def websocket_refresh_token_set_expiry(
         connection.send_error(msg["id"], "invalid_token_id", "Received invalid token")
         return
 
+    # A token that never expires outlives the user noticing it.
+    if not msg["enable_expiry"]:
+        hass.auth.async_require_step_up_or_deprecate(
+            connection.refresh_token_id, msg["type"]
+        )
     hass.auth.async_set_expiry(refresh_token, enable_expiry=msg["enable_expiry"])
     connection.send_result(msg["id"], {})
