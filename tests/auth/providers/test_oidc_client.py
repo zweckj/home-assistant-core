@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+from yarl import URL
 
 from homeassistant.auth.providers.oidc.client import (
     Identity,
@@ -23,6 +24,8 @@ from homeassistant.auth.providers.oidc.client import (
 )
 from homeassistant.auth.providers.oidc.const import MAX_RESPONSE_BYTES
 from homeassistant.core import HomeAssistant
+
+from tests.components.auth.common import discovery_document
 
 ISSUER = "https://idp.example.com"
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
@@ -55,17 +58,6 @@ def _oauth2_client(hass: HomeAssistant, **kwargs: Any) -> _OAuth2Client:
         }
         | kwargs,
     )
-
-
-def discovery_document(**overrides: Any) -> dict[str, Any]:
-    """Return a discovery document."""
-    return {
-        "issuer": ISSUER,
-        "authorization_endpoint": f"{ISSUER}/authorize",
-        "token_endpoint": f"{ISSUER}/token",
-        "jwks_uri": f"{ISSUER}/jwks",
-        "id_token_signing_alg_values_supported": ["RS256"],
-    } | overrides
 
 
 async def test_oidc_identity(hass: HomeAssistant) -> None:
@@ -158,7 +150,8 @@ async def test_async_discover_does_not_compare_issuer(
 ) -> None:
     """Test standalone discovery validates metadata without issuer binding."""
     aioclient_mock.get(
-        DISCOVERY_URL, json=discovery_document(issuer="https://other.example.com")
+        DISCOVERY_URL,
+        json=discovery_document(ISSUER, issuer="https://other.example.com"),
     )
 
     metadata = await async_discover(hass, DISCOVERY_URL)
@@ -177,6 +170,39 @@ async def test_oidc_metadata_refuses_redirects(
 
     with pytest.raises(OidcDiscoveryError, match="redirects"):
         await client.async_metadata()
+
+
+async def test_revocation_posts_the_refresh_token(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a refresh token is revoked at the advertised endpoint."""
+    aioclient_mock.get(
+        DISCOVERY_URL,
+        json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
+    )
+    aioclient_mock.post(f"{ISSUER}/revoke")
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    await client.async_revoke_token("refresh")
+
+    assert aioclient_mock.mock_calls[-1][1] == URL(f"{ISSUER}/revoke")
+    assert aioclient_mock.mock_calls[-1][2] == {
+        "token": "refresh",
+        "token_type_hint": "refresh_token",
+        "client_id": CLIENT_ID,
+    }
+
+
+async def test_revocation_without_an_endpoint_does_nothing(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test nothing is sent to a provider that offers no revocation."""
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    await client.async_revoke_token("refresh")
+
+    assert not any(call[0] == "POST" for call in aioclient_mock.mock_calls)
 
 
 def test_oidc_client_requires_an_https_issuer(hass: HomeAssistant) -> None:
@@ -433,7 +459,7 @@ async def test_authorization_issuer_accepted(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            authorization_response_iss_parameter_supported=supported
+            ISSUER, authorization_response_iss_parameter_supported=supported
         ),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
@@ -458,7 +484,7 @@ async def test_authorization_issuer_refused(
     aioclient_mock.get(
         DISCOVERY_URL,
         json=discovery_document(
-            authorization_response_iss_parameter_supported=supported
+            ISSUER, authorization_response_iss_parameter_supported=supported
         ),
     )
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
