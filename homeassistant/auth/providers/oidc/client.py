@@ -98,6 +98,10 @@ class OidcIdTokenError(OidcError):
     """Raised when an ID token fails validation."""
 
 
+class OidcSubjectChangedError(OidcIdTokenError):
+    """Raised when a refreshed ID token names another user (OIDC Core 12.2)."""
+
+
 class OidcSignInError(OidcError):
     """Raised when a sign-in returned no usable identity, naming the abort reason."""
 
@@ -752,8 +756,12 @@ class OidcClient(IdentityClient):
         *,
         nonce: str | None = None,
         access_token: str | None = None,
+        expected_subject: str | None = None,
     ) -> dict[str, Any]:
-        """Verify an ID token and return its claims."""
+        """Verify an ID token and return its claims.
+
+        A refreshed ID token passes the subject of the session as expected_subject.
+        """
         metadata = await self.async_metadata()
         algorithms = self._allowed_algorithms(metadata)
 
@@ -810,6 +818,9 @@ class OidcClient(IdentityClient):
             raise OidcIdTokenError("ID token nonce does not match the login attempt")
 
         self._verify_at_hash(claims, algorithm, access_token)
+
+        if expected_subject is not None and claims["sub"] != expected_subject:
+            raise OidcSubjectChangedError("Refreshed ID token names another subject")
 
         return claims
 

@@ -115,7 +115,7 @@ This applies to `PROVISION`. Credentials are only checked during login, which yi
 
 - Each session carries a `revalidate_after` deadline. A worker pass runs every minute and refreshes silently once a session is halfway there, leaving retry margin even at the five-minute minimum.
 - That deadline is enforced locally, before any network work. A provider that is unreachable, or that keeps failing, cannot hold a session open past it.
-- Success pushes the deadline out. An ID token in the refresh response is verified and must describe the same subject and pass the claim rules; otherwise the session ends at once.
+- Success pushes the deadline out. An ID token in the refresh response is verified with the session's subject as the expected subject (OIDC Core 12.2): another subject ends the session at once, while an ID token that fails verification for another reason leaves the session to its deadline.
 - Revalidation proves liveness and re-applies authorization. A refreshed ID token carrying `groups` is authoritative and can promote or demote. One that omits them says nothing about entitlement, so the grant is left for the next interactive login rather than read as renewed or withdrawn.
 - The display name and username are read once, while the account is created, so a refresh never renames anybody.
 - `invalid_grant` drops the session and every Home Assistant refresh token derived from it. A session with no external refresh token is dropped at its hard deadline; until then `async_validate_refresh_token` rejects late attempts.

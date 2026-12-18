@@ -35,6 +35,7 @@ from homeassistant.auth.providers.oidc.client import (
     OidcIdTokenError,
     OidcInvalidGrantError,
     OidcSignInError,
+    OidcSubjectChangedError,
     OidcTokenError,
     OidcTransientError,
 )
@@ -656,6 +657,20 @@ async def test_verify_id_token_refetches_rotated_keys(
     claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
     assert claims["sub"] == SUBJECT
+
+
+async def test_verify_id_token_refuses_another_subject(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a refreshed ID token must keep the subject of the session."""
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+    token = make_id_token(ISSUER, CLIENT_ID, sub="someone-else")
+
+    with pytest.raises(OidcSubjectChangedError):
+        await client.async_verify_id_token(token, expected_subject=SUBJECT)
+    assert (await client.async_verify_id_token(token))["sub"] == "someone-else"
 
 
 async def test_unknown_key_ids_refetch_once_per_window(
