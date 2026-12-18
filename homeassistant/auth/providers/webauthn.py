@@ -5,14 +5,13 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 import logging
 from time import time
-from typing import Any, Final, NamedTuple, cast, override
+from typing import Any, Final, NamedTuple, Self, override
 
 import probatio
 from webauthn import (
     base64url_to_bytes,
     generate_authentication_options,
     generate_registration_options,
-    options_to_json,
     verify_authentication_response,
     verify_registration_response,
 )
@@ -35,6 +34,7 @@ import yarl
 from homeassistant.const import CONF_ID
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.json import json_dumps
 from homeassistant.helpers.network import NoURLAvailableError, get_url, is_hass_url
 from homeassistant.util.network import is_ip_address
 
@@ -53,8 +53,9 @@ _LOGGER = logging.getLogger(__name__)
 
 WEBAUTHN_PROVIDER_TYPE: Final = "webauthn"
 
-SIGN_IN_TIMEOUT_MS: Final = 60000
-REGISTER_TIMEOUT_MS: Final = 60000
+CEREMONY_TIMEOUT_MS: Final = 60000
+# Every passkey sign-in stores the passkey again, so a user can't have endless ones.
+MAX_PASSKEYS_PER_USER: Final = 20
 
 CONF_RP_NAME: Final = "rp_name"
 CONF_AUTHENTICATION_CREDENTIAL: Final = "authentication_credential"
@@ -89,20 +90,43 @@ class _RelyingParty(NamedTuple):
 
 
 @callback
-def _async_relying_party(hass: HomeAssistant, origin: str) -> _RelyingParty:
+def _async_relying_party(hass: HomeAssistant, origin: str | None) -> _RelyingParty:
     """Return the relying party for an origin, which must be HTTPS and not an IP."""
+    if origin is None:
+        raise InvalidOriginError("No origin to run a WebAuthn ceremony for.")
     try:
         url = yarl.URL(origin).origin()
     except ValueError as err:
-        raise InvalidAuthError(f"Cannot use {origin} for WebAuthn.") from err
+        raise InvalidOriginError(f"Cannot use {origin} for WebAuthn.") from err
 
     if url.scheme != "https" or url.host is None or is_ip_address(url.host):
-        raise InvalidAuthError(f"Cannot use {origin} for WebAuthn.")
+        raise InvalidOriginError(f"Cannot use {origin} for WebAuthn.")
 
     if not is_hass_url(hass, str(url)):
-        raise InvalidAuthError(f"{origin} is not a known Home Assistant URL.")
+        raise InvalidOriginError(f"{origin} is not a known Home Assistant URL.")
 
     return _RelyingParty(url.host, str(url))
+
+
+class _PendingChallenge(NamedTuple):
+    """The challenge of a ceremony and when it runs out."""
+
+    challenge: bytes
+    # The timeout in the options is only a hint to the client.
+    expires_at: float
+
+    @classmethod
+    def of(
+        cls,
+        options: PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions,
+    ) -> Self:
+        """Return the pending challenge of ceremony options."""
+        return cls(options.challenge, time() + CEREMONY_TIMEOUT_MS / 1000)
+
+    @property
+    def expired(self) -> bool:
+        """Return if the ceremony ran out."""
+        return time() > self.expires_at
 
 
 @callback
@@ -123,36 +147,39 @@ def _async_served_relying_party_ids(hass: HomeAssistant) -> set[str]:
     return rp_ids
 
 
-@callback
-def async_get_provider(hass: HomeAssistant) -> WebAuthnProvider:
-    """Get the provider."""
-    for prv in hass.auth.auth_providers:
-        if prv.type == WEBAUTHN_PROVIDER_TYPE:
-            return cast(WebAuthnProvider, prv)
-    raise RuntimeError("Provider not found")
-
-
 @dataclass(kw_only=True)
-class WebAuthnCredentialMeta:
-    """Class to hold WebAuthn credential metadata."""
+class WebAuthnCredential:
+    """A passkey, as stored in the data of its credentials."""
 
     credential_id: str
     rp_id: str
+    credential_public_key: str
+    sign_count: int
     name: str = DEFAULT_CREDENTIAL_NAME
     created_at: float = field(default_factory=time)
     last_used_at: float = field(default_factory=time)
 
-
-@dataclass(kw_only=True)
-class WebAuthnCredential(WebAuthnCredentialMeta):
-    """A passkey, as stored in the data of its credentials."""
-
-    credential_public_key: str
-    sign_count: int
+    def as_meta(self) -> dict[str, Any]:
+        """Return what the user may see of the passkey."""
+        return {
+            "credential_id": self.credential_id,
+            "rp_id": self.rp_id,
+            "name": self.name,
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at,
+        }
 
 
 class InvalidAuthError(HomeAssistantError):
     """Raised when submitting invalid authentication."""
+
+
+class InvalidOriginError(InvalidAuthError):
+    """Raised when a ceremony can't run for the origin of the request."""
+
+
+class TooManyPasskeysError(HomeAssistantError):
+    """Raised when a user already has as many passkeys as allowed."""
 
 
 class CredentialNotFoundError(HomeAssistantError):
@@ -180,9 +207,9 @@ class WebAuthnProvider(AuthProvider):
         # The credential ID of every registered passkey, for the synchronous
         # login check and to refuse a passkey registered twice.
         self._credential_ids: set[str] = set()
-        # Challenge and deadline of each user's pending ceremony.
-        self._pending_registration_challenges: dict[str, tuple[bytes, float]] = {}
-        self._pending_step_up_challenges: dict[str, tuple[bytes, float]] = {}
+        # The pending ceremonies, by user ID.
+        self._pending_registrations: dict[str, _PendingChallenge] = {}
+        self._pending_step_ups: dict[str, _PendingChallenge] = {}
 
     @property
     @override
@@ -242,10 +269,15 @@ class WebAuthnProvider(AuthProvider):
         return None
 
     async def async_start_registration(
-        self, user: User, origin: str
-    ) -> PublicKeyCredentialCreationOptions:
-        """Register a new WebAuthn credential."""
+        self, user: User, origin: str | None
+    ) -> dict[str, Any]:
+        """Return the options the client needs to create a passkey."""
         relying_party = _async_relying_party(self.hass, origin)
+        passkeys = self._async_passkeys(user)
+        if len(passkeys) >= MAX_PASSKEYS_PER_USER:
+            raise TooManyPasskeysError(
+                f"A user can have at most {MAX_PASSKEYS_PER_USER} passkeys."
+            )
 
         options = generate_registration_options(
             rp_name=self.config[CONF_RP_NAME],
@@ -257,50 +289,39 @@ class WebAuthnProvider(AuthProvider):
                 PublicKeyCredentialDescriptor(
                     id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
                 )
-                for credentials in self._async_passkeys(user)
+                for credentials in passkeys
             ],
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.REQUIRED,
                 user_verification=UserVerificationRequirement.REQUIRED,
             ),
-            timeout=REGISTER_TIMEOUT_MS,
+            timeout=CEREMONY_TIMEOUT_MS,
         )
-
-        self._pending_registration_challenges[user.id] = (
-            options.challenge,
-            time() + REGISTER_TIMEOUT_MS / 1000,
-        )
-
-        _LOGGER.debug(
-            "Registration options for %s: %s", user.id, options_to_json(options)
-        )
-        return options
+        self._pending_registrations[user.id] = _PendingChallenge.of(options)
+        return options_to_json_dict(options)
 
     async def async_verify_registration(
         self,
         user: User,
         credential: dict[str, Any],
-        origin: str,
+        origin: str | None,
         name: str | None = None,
     ) -> None:
         """Complete the registration of a new WebAuthn credential."""
-        pending = self._pending_registration_challenges.pop(user.id, None)
-        # The timeout in the options is only a hint to the client.
-        if pending is None or time() > pending[1]:
-            raise InvalidAuthError("No pending registration found for user.")
-        challenge = pending[0]
-
         relying_party = _async_relying_party(self.hass, origin)
+        pending = self._pending_registrations.pop(user.id, None)
+        if pending is None or pending.expired:
+            raise InvalidAuthError("No pending registration found for user.")
 
         try:
             verification = verify_registration_response(
                 credential=credential,
-                expected_challenge=challenge,
+                expected_challenge=pending.challenge,
                 expected_rp_id=relying_party.id,
                 expected_origin=relying_party.origin,
                 require_user_verification=True,
             )
-        except WebAuthnException as err:
+        except (WebAuthnException, ValueError) as err:
             raise InvalidAuthError("Registration failed.") from err
 
         passkey = WebAuthnCredential(
@@ -331,38 +352,46 @@ class WebAuthnProvider(AuthProvider):
         await self.hass.auth.async_remove_refresh_tokens_for_credentials(credentials)
         self._credential_ids.discard(credentials.data[CONF_CREDENTIAL_ID])
 
-    async def async_start_authentication(
-        self, origin: str
-    ) -> PublicKeyCredentialRequestOptions:
-        """Start the authentication process."""
+    @callback
+    def async_start_authentication(
+        self, origin: str | None, user: User | None = None
+    ) -> tuple[_PendingChallenge, dict[str, Any]]:
+        """Return the challenge and the options of a passkey sign-in.
 
+        With a user, only their passkeys are offered.
+        """
         options = generate_authentication_options(
             rp_id=_async_relying_party(self.hass, origin).id,
+            allow_credentials=None
+            if user is None
+            else [
+                PublicKeyCredentialDescriptor(
+                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
+                )
+                for credentials in self._async_passkeys(user)
+            ],
             user_verification=UserVerificationRequirement.REQUIRED,
-            timeout=SIGN_IN_TIMEOUT_MS,
+            timeout=CEREMONY_TIMEOUT_MS,
         )
-        _LOGGER.debug("Authentication options: %s", options_to_json(options))
-        return options
+        return _PendingChallenge.of(options), options_to_json_dict(options)
 
     async def async_verify_authentication(
-        self, credential: str | dict[str, Any], challenge: bytes, origin: str
+        self, credential: str | dict[str, Any], challenge: bytes, origin: str | None
     ) -> Credentials:
         """Complete the authentication process and return the passkey used."""
-
-        try:
-            parsed = parse_authentication_credential_json(credential)
-        except WebAuthnException as err:
-            raise InvalidAuthError("Malformed credential.") from err
-
-        if (user_handle := parsed.response.user_handle) is None:
-            raise InvalidAuthError("Credential is not discoverable.")
-
-        try:
-            user_id = user_handle.decode()
-        except UnicodeDecodeError as err:
-            raise InvalidAuthError("Invalid user handle.") from err
-
         relying_party = _async_relying_party(self.hass, origin)
+        try:
+            # A malformed user handle raises a ValueError.
+            parsed = parse_authentication_credential_json(credential)
+            user_id = (
+                None
+                if parsed.response.user_handle is None
+                else parsed.response.user_handle.decode()
+            )
+        except (WebAuthnException, ValueError) as err:
+            raise InvalidAuthError("Malformed credential.") from err
+        if user_id is None:
+            raise InvalidAuthError("Credential is not discoverable.")
 
         # The user handle and the credential ID have to name the same passkey.
         if (user := await self.hass.auth.async_get_user(user_id)) is None or (
@@ -381,7 +410,8 @@ class WebAuthnProvider(AuthProvider):
                 credential_current_sign_count=passkey.sign_count,
                 require_user_verification=True,
             )
-        except WebAuthnException as err:
+        # A stored key that is not on its curve raises a ValueError.
+        except (WebAuthnException, ValueError) as err:
             raise InvalidAuthError("Authentication failed.") from err
 
         passkey.sign_count = response.new_sign_count
@@ -394,27 +424,11 @@ class WebAuthnProvider(AuthProvider):
         self, user: User, context: AuthFlowContext | None
     ) -> dict[str, Any]:
         """Return the options the client needs to build a passkey proof."""
-        origin = context.get("origin") if context else None
-        if origin is None:
-            raise InvalidAuthError("No origin to run a WebAuthn ceremony for.")
-
-        options = generate_authentication_options(
-            rp_id=_async_relying_party(self.hass, origin).id,
-            # The user is known here, so only their own passkeys are offered.
-            allow_credentials=[
-                PublicKeyCredentialDescriptor(
-                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
-                )
-                for credentials in self._async_passkeys(user)
-            ],
-            user_verification=UserVerificationRequirement.REQUIRED,
-            timeout=SIGN_IN_TIMEOUT_MS,
+        pending, options = self.async_start_authentication(
+            context.get("origin") if context else None, user
         )
-        self._pending_step_up_challenges[user.id] = (
-            options.challenge,
-            time() + SIGN_IN_TIMEOUT_MS / 1000,
-        )
-        return options_to_json_dict(options)
+        self._pending_step_ups[user.id] = pending
+        return options
 
     @override
     async def async_verify_step_up(
@@ -422,12 +436,14 @@ class WebAuthnProvider(AuthProvider):
     ) -> None:
         """Verify a passkey proof from an already signed in user."""
         origin = context.get("origin") if context else None
-        if origin is None:
-            raise InvalidStepUpError("No origin to verify a passkey against.")
+        # Checked first, so a request from elsewhere doesn't use up the challenge.
+        try:
+            _async_relying_party(self.hass, origin)
+        except InvalidAuthError as err:
+            raise InvalidStepUpError("No origin to verify a passkey against.") from err
 
-        challenge = self._pending_step_up_challenges.pop(user.id, None)
-        # The timeout in the options is only a hint to the client.
-        if challenge is None or time() > challenge[1]:
+        pending = self._pending_step_ups.pop(user.id, None)
+        if pending is None or pending.expired:
             raise InvalidStepUpError("No pending step up challenge for user.")
 
         if (credential := data.get(CONF_AUTHENTICATION_CREDENTIAL)) is None:
@@ -435,7 +451,7 @@ class WebAuthnProvider(AuthProvider):
 
         try:
             credentials = await self.async_verify_authentication(
-                credential, challenge[0], origin
+                credential, pending.challenge, origin
             )
         except InvalidAuthError as err:
             raise InvalidStepUpError("Passkey step up failed.") from err
@@ -461,20 +477,11 @@ class WebAuthnProvider(AuthProvider):
         await self.hass.auth.async_remove_credentials(credentials)
 
     @callback
-    def async_list_credentials_meta(self, user: User) -> list[WebAuthnCredentialMeta]:
-        """List all registered credentials for a user."""
+    def async_list_credentials(self, user: User) -> list[WebAuthnCredential]:
+        """Return the passkeys of a user."""
         return [
-            WebAuthnCredentialMeta(
-                credential_id=passkey.credential_id,
-                rp_id=passkey.rp_id,
-                name=passkey.name,
-                created_at=passkey.created_at,
-                last_used_at=passkey.last_used_at,
-            )
-            for passkey in (
-                WebAuthnCredential(**credentials.data)
-                for credentials in self._async_passkeys(user)
-            )
+            WebAuthnCredential(**credentials.data)
+            for credentials in self._async_passkeys(user)
         ]
 
     @callback
@@ -499,30 +506,26 @@ class WebAuthnProvider(AuthProvider):
 class WebAuthnLoginFlow(LoginFlow[WebAuthnProvider]):
     """Handler for the login flow."""
 
-    _challenge: bytes
-    _challenge_expires_at: float
+    _pending: _PendingChallenge
 
     @override
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> AuthFlowResult:
         """Initialize the login flow."""
-
         errors: dict[str, str] = {}
         # Client supplied, so the origin is checked again for every ceremony.
-        if (origin := self.context.get("origin")) is None:
-            return self.async_abort(reason="missing_origin")
+        origin = self.context.get("origin")
 
         if user_input is not None:
-            # The timeout in the options is only a hint to the client.
-            if time() > self._challenge_expires_at:
+            if self._pending.expired:
                 _LOGGER.debug("Passkey login rejected: challenge expired")
                 errors["base"] = "invalid_auth"
             else:
                 try:
                     credentials = await self._auth_provider.async_verify_authentication(
                         user_input[CONF_AUTHENTICATION_CREDENTIAL],
-                        self._challenge,
+                        self._pending.challenge,
                         origin,
                     )
                 except InvalidAuthError as err:
@@ -532,13 +535,13 @@ class WebAuthnLoginFlow(LoginFlow[WebAuthnProvider]):
                     return await self.async_finish(credentials)
 
         try:
-            options = await self._auth_provider.async_start_authentication(origin)
+            self._pending, options = self._auth_provider.async_start_authentication(
+                origin
+            )
         except InvalidAuthError as err:
             _LOGGER.debug("Cannot offer a passkey login: %s", err)
             return self.async_abort(reason="invalid_origin")
 
-        self._challenge = options.challenge
-        self._challenge_expires_at = time() + SIGN_IN_TIMEOUT_MS / 1000
         return self.async_show_form(
             step_id="init",
             data_schema=probatio.Schema(
@@ -546,6 +549,6 @@ class WebAuthnLoginFlow(LoginFlow[WebAuthnProvider]):
                     probatio.Required(CONF_AUTHENTICATION_CREDENTIAL): str,
                 }
             ),
-            description_placeholders={"webauthn_options": options_to_json(options)},
+            description_placeholders={"webauthn_options": json_dumps(options)},
             errors=errors,
         )

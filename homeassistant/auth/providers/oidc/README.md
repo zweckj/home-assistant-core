@@ -139,6 +139,9 @@ Ending the sessions of an identity provider removes every Home Assistant refresh
 
 - Every endpoint must be HTTPS, including `userinfo_endpoint` and `revocation_endpoint` from discovery, which carry bearer and refresh tokens.
 - No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
+- Discovery documents and key sets are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response.
+- All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
+- The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
 - A spec can waive all three HTTPS rules with `allow_insecure_transport`, for an identity provider on a trusted network that cannot be given a certificate; integrations should offer it in advanced mode only. It only relaxes the scheme: endpoints still need a host and may not carry credentials or a fragment. It is part of the trust key, so toggling it ends that identity provider's sessions.
 - The discovery document is read from the issuer's well-known path. A protocol whose identity provider publishes it elsewhere passes `discovery_url` to its `OidcClient`.

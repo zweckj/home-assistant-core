@@ -21,6 +21,7 @@ from homeassistant.auth.providers.oidc.client import (
     async_bearer_get,
     async_discover,
 )
+from homeassistant.auth.providers.oidc.const import MAX_RESPONSE_BYTES
 from homeassistant.core import HomeAssistant
 
 ISSUER = "https://idp.example.com"
@@ -354,6 +355,35 @@ async def test_bearer_get_refuses_redirects(
         )
 
 
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        pytest.param(" " * (MAX_RESPONSE_BYTES + 1), "more than", id="oversized"),
+        pytest.param("not json", "invalid JSON", id="not-json"),
+    ],
+)
+async def test_bearer_get_refuses_unusable_bodies(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, text: str, match: str
+) -> None:
+    """Test a profile that is not a small JSON document is refused."""
+    aioclient_mock.get(PROFILE_URL, text=text)
+
+    with pytest.raises(OidcError, match=match):
+        await async_bearer_get(
+            hass, PROFILE_URL, "token", endpoint="profile", fetching="the profile"
+        )
+
+
+async def test_oauth2_authorization_issuer(hass: HomeAssistant) -> None:
+    """Test a plain OAuth2 response may omit iss but can't name another issuer."""
+    client = _oauth2_client(hass)
+
+    await client.async_verify_authorization_issuer(None)
+    await client.async_verify_authorization_issuer(client.issuer)
+    with pytest.raises(OidcError, match="another issuer"):
+        await client.async_verify_authorization_issuer("https://other.example.com")
+
+
 def test_oidc_client_uses_a_given_discovery_url(hass: HomeAssistant) -> None:
     """Test a client may fetch discovery from elsewhere than its issuer."""
     client = OidcClient(
@@ -372,3 +402,66 @@ def test_oidc_client_uses_a_given_discovery_url(hass: HomeAssistant) -> None:
             client_id=CLIENT_ID,
             discovery_url="http://discovery.example.com/openid-configuration",
         )
+
+
+async def test_oidc_metadata_refuses_an_oversized_document(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a discovery document far larger than any real one is refused."""
+    aioclient_mock.get(DISCOVERY_URL, text=" " * (MAX_RESPONSE_BYTES + 1))
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    with pytest.raises(OidcDiscoveryError, match="larger than"):
+        await client.async_metadata()
+
+
+@pytest.mark.parametrize(
+    ("supported", "iss"),
+    [
+        pytest.param(False, None, id="not-sent"),
+        pytest.param(True, ISSUER, id="sent"),
+        pytest.param(False, ISSUER, id="sent-unannounced"),
+    ],
+)
+async def test_authorization_issuer_accepted(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    supported: bool,
+    iss: str | None,
+) -> None:
+    """Test a response naming this issuer, or none when it isn't announced, passes."""
+    aioclient_mock.get(
+        DISCOVERY_URL,
+        json=discovery_document(
+            authorization_response_iss_parameter_supported=supported
+        ),
+    )
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    await client.async_verify_authorization_issuer(iss)
+
+
+@pytest.mark.parametrize(
+    ("supported", "iss"),
+    [
+        pytest.param(True, None, id="missing"),
+        pytest.param(False, "https://other-idp.example.com", id="other-issuer"),
+    ],
+)
+async def test_authorization_issuer_refused(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    supported: bool,
+    iss: str | None,
+) -> None:
+    """Test a code that another identity provider sent back is refused (RFC 9207)."""
+    aioclient_mock.get(
+        DISCOVERY_URL,
+        json=discovery_document(
+            authorization_response_iss_parameter_supported=supported
+        ),
+    )
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    with pytest.raises(OidcError):
+        await client.async_verify_authorization_issuer(iss)

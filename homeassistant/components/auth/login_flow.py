@@ -129,31 +129,36 @@ BROWSER_TOKEN_COOKIE_PREFIX = "hass_login_browser_"
 AUTH_COOKIE_PATH = "/auth"
 
 
-def _browser_token_cookie(flow_id: str) -> str:
-    """Return the browser-token cookie name for a login flow."""
-    return f"{BROWSER_TOKEN_COOKIE_PREFIX}{flow_id}"
+def _browser_token_cookie(request: web.Request, flow_id: str) -> tuple[str, str]:
+    """Return the name and path of the browser-token cookie of a login flow."""
+    # Only this host can set a __Host- cookie, and only over HTTPS, so a
+    # sibling domain can't plant one for a flow of its own.
+    if request.secure:
+        return f"__Host-{BROWSER_TOKEN_COOKIE_PREFIX}{flow_id}", "/"
+    return f"{BROWSER_TOKEN_COOKIE_PREFIX}{flow_id}", AUTH_COOKIE_PATH
 
 
 def _set_browser_token(
     request: web.Request, response: web.StreamResponse, flow_id: str, token: str
 ) -> None:
     """Tie the browser to a flow that leaves it for an external step."""
+    name, path = _browser_token_cookie(request, flow_id)
     response.set_cookie(
-        _browser_token_cookie(flow_id),
+        name,
         token,
         max_age=LOGIN_STATE_EXPIRATION,
         httponly=True,
         secure=request.secure,
         # Strict would drop the cookie on the top level navigation back.
         samesite="Lax",
-        path=AUTH_COOKIE_PATH,
+        path=path,
     )
 
 
 def _has_browser_token(request: web.Request, flow: AuthFlowResult) -> bool:
     """Return if the request comes from the browser that started the flow."""
     expected = flow["context"].get("browser_token")
-    presented = request.cookies.get(_browser_token_cookie(flow["flow_id"]))
+    presented = request.cookies.get(_browser_token_cookie(request, flow["flow_id"])[0])
     return (
         expected is not None
         and presented is not None
@@ -617,7 +622,8 @@ class LoginFlowResourceView(LoginFlowBaseView):
             data_entry_flow.FlowResultType.ABORT,
             data_entry_flow.FlowResultType.CREATE_ENTRY,
         ):
-            response.del_cookie(_browser_token_cookie(flow_id), path=AUTH_COOKIE_PATH)
+            name, path = _browser_token_cookie(request, flow_id)
+            response.del_cookie(name, path=path, secure=request.secure)
         return response
 
     async def delete(self, request: web.Request, flow_id: str) -> web.Response:
@@ -628,7 +634,8 @@ class LoginFlowResourceView(LoginFlowBaseView):
             return self.json_message("Invalid flow specified", HTTPStatus.NOT_FOUND)
 
         response = self.json_message("Flow aborted")
-        response.del_cookie(_browser_token_cookie(flow_id), path=AUTH_COOKIE_PATH)
+        name, path = _browser_token_cookie(request, flow_id)
+        response.del_cookie(name, path=path, secure=request.secure)
         return response
 
 
