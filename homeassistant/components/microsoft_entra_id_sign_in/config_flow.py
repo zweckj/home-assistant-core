@@ -7,74 +7,34 @@ import uuid
 import probatio
 
 from homeassistant.components.auth import (
-    AccountPolicy,
+    ACCOUNT_OPTIONS,
+    CLIENT_ID_SELECTOR,
+    CLIENT_SECRET_SELECTOR,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
 )
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
-from homeassistant.helpers.selector import (
-    NumberSelector,
-    NumberSelectorConfig,
-    NumberSelectorMode,
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
-    TextSelector,
-    TextSelectorConfig,
-    TextSelectorType,
-)
+from homeassistant.helpers.selector import TextSelector
 
-from .const import (
-    CONF_ACCOUNTS,
-    CONF_ADMIN_GROUP,
-    CONF_REVALIDATE_INTERVAL,
-    CONF_TENANT_ID,
-    DEFAULT_REVALIDATE_INTERVAL,
-    DOMAIN,
-)
+from .const import CONF_TENANT_ID, DOMAIN
 from .identity_provider import get_identity_provider
 
 PORTAL_URL = "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
 # Personal Microsoft accounts; anyone can create one.
 CONSUMERS_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
-_TEXT_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT))
-_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
-
 DATA_SCHEMA = probatio.Schema(
     {
-        probatio.Required(CONF_TENANT_ID): _TEXT_SELECTOR,
-        probatio.Required(CONF_CLIENT_ID): _TEXT_SELECTOR,
-        probatio.Required(CONF_CLIENT_SECRET): _PASSWORD_SELECTOR,
+        probatio.Required(CONF_TENANT_ID): TextSelector(),
+        probatio.Required(CONF_CLIENT_ID): CLIENT_ID_SELECTOR,
+        probatio.Required(CONF_CLIENT_SECRET): CLIENT_SECRET_SELECTOR,
     }
 )
 # Entra ID account IDs are pairwise per application, so only the secret can
 # change without re-linking every account.
 RECONFIGURE_SCHEMA = probatio.Schema(
-    {probatio.Required(CONF_CLIENT_SECRET): _PASSWORD_SELECTOR}
-)
-OPTIONS_SCHEMA = probatio.Schema(
-    {
-        probatio.Required(
-            CONF_ACCOUNTS, default=AccountPolicy.LINK.value
-        ): SelectSelector(
-            SelectSelectorConfig(
-                options=[policy.value for policy in AccountPolicy],
-                translation_key=CONF_ACCOUNTS,
-                mode=SelectSelectorMode.DROPDOWN,
-            )
-        ),
-        probatio.Optional(CONF_ADMIN_GROUP, default=""): _TEXT_SELECTOR,
-        probatio.Required(
-            CONF_REVALIDATE_INTERVAL, default=DEFAULT_REVALIDATE_INTERVAL
-        ): probatio.All(
-            NumberSelector(
-                NumberSelectorConfig(min=5, max=43200, mode=NumberSelectorMode.BOX)
-            ),
-            probatio.Coerce(int),
-        ),
-    }
+    {probatio.Required(CONF_CLIENT_SECRET): CLIENT_SECRET_SELECTOR}
 )
 
 
@@ -83,7 +43,7 @@ class MicrosoftEntraIdSignInConfigFlow(IdentityProviderConfigFlow, domain=DOMAIN
 
     DATA_SCHEMA = DATA_SCHEMA
     RECONFIGURE_SCHEMA = RECONFIGURE_SCHEMA
-    OPTIONS_SCHEMA = OPTIONS_SCHEMA
+    OPTIONS_SCHEMA = probatio.Schema(ACCOUNT_OPTIONS)
     USER_PLACEHOLDERS = {"portal_url": PORTAL_URL}
     RECONFIGURE_PLACEHOLDERS = (CONF_CLIENT_ID, CONF_TENANT_ID)
     identity_provider = staticmethod(get_identity_provider)

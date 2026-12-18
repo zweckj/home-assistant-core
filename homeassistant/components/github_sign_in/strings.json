@@ -14,13 +14,14 @@
     "step": {
       "reconfigure": {
         "data": {
-          "client_id": "Client ID",
-          "client_secret": "Client secret"
+          "client_id": "[%key:component::github_sign_in::config::step::user::data::client_id%]",
+          "client_secret": "[%key:component::github_sign_in::config::step::user::data::client_secret%]"
         },
         "data_description": {
-          "client_id": "The client ID from your GitHub OAuth App.",
-          "client_secret": "The client secret from your GitHub OAuth App."
-        }
+          "client_id": "[%key:component::github_sign_in::config::step::user::data_description::client_id%]",
+          "client_secret": "[%key:component::github_sign_in::config::step::user::data_description::client_secret%]"
+        },
+        "description": "The redirect URIs registered with the identity provider must include:\n\n{redirect_uris}"
       },
       "user": {
         "data": {

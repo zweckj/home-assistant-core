@@ -178,7 +178,11 @@ async def test_reconfigure_success(
         get_schema_suggested_value(result["data_schema"].schema, CONF_CLIENT_SECRET)
         is None
     )
-    assert result["description_placeholders"] == {CONF_CLIENT_ID: "client-id"}
+    assert result["description_placeholders"] == {
+        CONF_CLIENT_ID: "client-id",
+        "redirect_uris": "- `https://example.com/auth/login_callback`\n"
+        "- `http://10.10.10.10:8123/auth/login_callback`",
+    }
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], UPDATED_INPUT

@@ -14,12 +14,12 @@
     "step": {
       "reconfigure": {
         "data": {
-          "client_secret": "Client secret"
+          "client_secret": "[%key:component::microsoft_account_sign_in::config::step::user::data::client_secret%]"
         },
         "data_description": {
           "client_secret": "Enter a new client secret from the existing app registration."
         },
-        "description": "Update the client secret for application `{client_id}`. The application cannot be changed without re-linking accounts, because Microsoft account IDs are pairwise per application."
+        "description": "Update the client secret for application `{client_id}`. The application cannot be changed without re-linking accounts, because Microsoft account IDs are pairwise per application.\n\nThe redirect URIs registered with the identity provider must include:\n\n{redirect_uris}"
       },
       "user": {
         "data": {

@@ -9,10 +9,12 @@ from pytest_homeassistant.typing import ClientSessionGenerator
 from syrupy.assertion import SnapshotAssertion
 
 from homeassistant.auth.providers.oidc.spec import validate_identity_provider
-from homeassistant.components.microsoft_entra_id_sign_in.const import (
+from homeassistant.components.auth import (
     CONF_ACCOUNTS,
     CONF_ADMIN_GROUP,
     CONF_REVALIDATE_INTERVAL,
+)
+from homeassistant.components.microsoft_entra_id_sign_in.const import (
     CONF_TENANT_ID,
     DOMAIN,
 )

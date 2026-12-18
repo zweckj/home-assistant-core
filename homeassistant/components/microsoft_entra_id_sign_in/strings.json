@@ -16,12 +16,12 @@
     "step": {
       "reconfigure": {
         "data": {
-          "client_secret": "Client secret"
+          "client_secret": "[%key:component::microsoft_entra_id_sign_in::config::step::user::data::client_secret%]"
         },
         "data_description": {
           "client_secret": "Enter a new client secret from the existing app registration."
         },
-        "description": "Update the client secret for tenant `{tenant_id}` and application `{client_id}`. The application cannot be changed without re-linking accounts, because Entra ID account IDs are pairwise per application."
+        "description": "Update the client secret for tenant `{tenant_id}` and application `{client_id}`. The application cannot be changed without re-linking accounts, because Entra ID account IDs are pairwise per application.\n\nThe redirect URIs registered with the identity provider must include:\n\n{redirect_uris}"
       },
       "user": {
         "data": {
@@ -41,8 +41,8 @@
   "options": {
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
-      "invalid_config": "The identity provider configuration is not valid.",
-      "invalid_discovery": "The identity provider returned an invalid OpenID Connect configuration.",
+      "invalid_config": "[%key:component::microsoft_entra_id_sign_in::config::error::invalid_config%]",
+      "invalid_discovery": "[%key:component::microsoft_entra_id_sign_in::config::error::invalid_discovery%]",
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "step": {

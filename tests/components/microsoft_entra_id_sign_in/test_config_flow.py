@@ -6,14 +6,16 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.components.auth import IdentityProviderError
+from homeassistant.components.auth import (
+    CONF_ACCOUNTS,
+    CONF_ADMIN_GROUP,
+    CONF_REVALIDATE_INTERVAL,
+    IdentityProviderError,
+)
 from homeassistant.components.microsoft_entra_id_sign_in.config_flow import (
     CONSUMERS_TENANT_ID,
 )
 from homeassistant.components.microsoft_entra_id_sign_in.const import (
-    CONF_ACCOUNTS,
-    CONF_ADMIN_GROUP,
-    CONF_REVALIDATE_INTERVAL,
     CONF_TENANT_ID,
     DOMAIN,
 )
