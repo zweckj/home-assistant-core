@@ -674,6 +674,7 @@ async def test_delete_from_own_session_returns_result_before_disconnect(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator
 ) -> None:
     """Test passkey deletion replies before closing the session that invoked it."""
+    await async_process_ha_core_config(hass, {"external_url": ORIGIN})
     hass.auth = await auth_manager_from_config(hass, [{"type": "webauthn"}], [])
     provider = hass.auth.get_auth_provider("webauthn", None)
     assert isinstance(provider, WebAuthnProvider)
