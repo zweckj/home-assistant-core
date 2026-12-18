@@ -10,8 +10,6 @@
       'admin_group': None,
       'display_name_claim': 'given_name',
       'issuer': 'https://idp.example.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'groups',
@@ -33,8 +31,6 @@
       'admin_group': None,
       'display_name_claim': 'name',
       'issuer': 'http://idp.example.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'profile',
@@ -77,8 +73,6 @@
       'admin_group': 'home-assistant-admins',
       'display_name_claim': 'name',
       'issuer': 'https://idp.example.com',
-      'required_claims': dict({
-      }),
       'scopes': tuple(
         'openid',
         'profile',
