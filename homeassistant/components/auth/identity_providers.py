@@ -3,14 +3,13 @@
 import asyncio
 from collections.abc import Mapping
 import logging
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from homeassistant.auth.models import User
 from homeassistant.auth.providers.oidc import (
     IdentityProvider,
     IdentityProviderError,
     OidcAuthProvider,
-    OidcIdentityProvider,
     async_get_provider,
 )
 from homeassistant.config_entries import (
@@ -106,6 +105,11 @@ def async_get_login_callback_url(hass: HomeAssistant) -> str:
     return uri
 
 
+def _invalid_issue_id(entry_id: str) -> str:
+    """Return the repair issue ID of an invalid identity provider entry."""
+    return f"invalid_identity_provider_{entry_id}"
+
+
 async def async_setup_identity_providers(hass: HomeAssistant) -> None:
     """Set up integration identity provider platforms."""
     bridge = _IdentityProviderBridge(hass)
@@ -120,8 +124,6 @@ class _IdentityProviderBridge:
         self.hass = hass
         self._lock = asyncio.Lock()
         self._platforms: dict[str, IdentityProviderPlatform] = {}
-        self._registered: dict[str, tuple[IdentityProvider, str]] = {}
-        self._disabled_sessions_ended: set[str] = set()
 
     async def async_setup(self) -> None:
         """Set up integration platform processing and config entry change hooks."""
@@ -163,7 +165,7 @@ class _IdentityProviderBridge:
         """Handle a config entry change."""
         if entry.domain not in self._platforms and (
             (provider := async_get_provider(self.hass)) is None
-            or entry.entry_id not in provider.identity_provider_ids
+            or provider.async_get_child_provider(entry.entry_id) is None
         ):
             return
         self.hass.async_create_task(
@@ -180,104 +182,90 @@ class _IdentityProviderBridge:
         """Remove stored identity providers with no config entry after startup."""
         if (provider := async_get_provider(hass)) is None:
             return
-        for idp_id in provider.identity_provider_ids:
-            if hass.config_entries.async_get_entry(idp_id) is None:
-                await self._async_reconcile(idp_id)
+        for child in list(provider.child_providers):
+            if TYPE_CHECKING:
+                assert child.id is not None
+            if hass.config_entries.async_get_entry(child.id) is None:
+                await self._async_reconcile(child.id)
 
     async def _async_reconcile(
         self, entry_id: str, *, removed_entry: ConfigEntry | None = None
     ) -> None:
         """Reconcile one config entry to the auth engine."""
         async with self._lock:
-            await self._async_reconcile_locked(entry_id, removed_entry=removed_entry)
+            entry = self.hass.config_entries.async_get_entry(entry_id)
+            if (provider := async_get_provider(self.hass)) is None:
+                if entry is not None and entry.domain in self._platforms:
+                    self._async_create_disabled_issue()
+                return
 
-    async def _async_reconcile_locked(
-        self, entry_id: str, *, removed_entry: ConfigEntry | None
-    ) -> None:
-        """Reconcile one config entry to the auth engine with the lock held."""
-        entry = self.hass.config_entries.async_get_entry(entry_id)
-        provider = async_get_provider(self.hass)
+            registered = provider.async_get_child_provider(entry_id) is not None
+            if entry is None:
+                if registered:
+                    title = removed_entry.title if removed_entry else entry_id
+                    await self._async_remove_identity_provider(
+                        provider, entry_id, title
+                    )
+                return
 
-        if provider is None:
-            if entry is not None and entry.domain in self._platforms:
-                self._async_create_disabled_issue()
-            return
-
-        if entry is None:
-            if entry_id in provider.identity_provider_ids:
-                title = removed_entry.title if removed_entry else entry_id
-                await self._async_remove_identity_provider(provider, entry_id, title)
-            return
-
-        platform = self._platforms.get(entry.domain)
-        has_record = entry_id in provider.identity_provider_ids
-
-        if entry.disabled_by:
-            if has_record:
-                self._async_suspend(provider, entry_id)
-                if entry_id not in self._disabled_sessions_ended:
+            if entry.disabled_by:
+                if registered:
+                    provider.async_suspend_identity_provider(entry_id)
                     await provider.async_end_identity_provider_sessions(entry_id)
-                    self._disabled_sessions_ended.add(entry_id)
-            return
+                return
 
-        self._disabled_sessions_ended.discard(entry_id)
+            platform = self._platforms.get(entry.domain)
+            if entry.state is not ConfigEntryState.LOADED or platform is None:
+                provider.async_suspend_identity_provider(entry_id)
+                return
 
-        if entry.state is not ConfigEntryState.LOADED or platform is None:
-            self._async_suspend(provider, entry_id)
-            return
+            try:
+                spec = platform.get_identity_provider(entry.data, entry.options)
+            except Exception:
+                _LOGGER.exception(
+                    "Error getting identity provider from %s", entry.domain
+                )
+                self._async_mark_invalid(provider, entry)
+                return
 
-        try:
-            spec = platform.get_identity_provider(entry.data, entry.options)
-        except Exception:
-            _LOGGER.exception("Error getting identity provider from %s", entry.domain)
-            self._async_suspend(provider, entry_id)
-            self._async_create_invalid_issue(entry.title, entry.domain, entry_id)
-            return
+            try:
+                await provider.async_register_identity_provider(
+                    entry_id, domain=entry.domain, title=entry.title, spec=spec
+                )
+            except IdentityProviderError as err:
+                _LOGGER.warning(
+                    "Invalid identity provider %s from %s: %s",
+                    entry_id,
+                    entry.domain,
+                    err.reason,
+                )
+                self._async_mark_invalid(provider, entry)
+                return
 
-        child = provider.async_get_child_provider(entry_id)
-        if (
-            self._registered.get(entry_id) == (spec, entry.title)
-            and isinstance(child, OidcIdentityProvider)
-            and child.active
-        ):
-            return
-
-        try:
-            await provider.async_register_identity_provider(
-                entry_id, domain=entry.domain, title=entry.title, spec=spec
-            )
-        except IdentityProviderError as err:
-            _LOGGER.warning(
-                "Invalid identity provider %s from %s: %s",
-                entry_id,
-                entry.domain,
-                err.reason,
-            )
-            self._async_suspend(provider, entry_id)
-            self._async_create_invalid_issue(entry.title, entry.domain, entry_id)
-            return
-
-        self._registered[entry_id] = (spec, entry.title)
-        ir.async_delete_issue(
-            self.hass, DOMAIN, f"invalid_identity_provider_{entry_id}"
-        )
+            ir.async_delete_issue(self.hass, DOMAIN, _invalid_issue_id(entry_id))
 
     @callback
-    def _async_suspend(self, provider: OidcAuthProvider, entry_id: str) -> None:
-        """Suspend an identity provider and forget its registered spec."""
-        provider.async_suspend_identity_provider(entry_id)
-        self._registered.pop(entry_id, None)
+    def _async_mark_invalid(
+        self, provider: OidcAuthProvider, entry: ConfigEntry
+    ) -> None:
+        """Suspend an identity provider the entry can't configure and tell why."""
+        provider.async_suspend_identity_provider(entry.entry_id)
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            _invalid_issue_id(entry.entry_id),
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="invalid_identity_provider",
+            translation_placeholders={"title": entry.title, "domain": entry.domain},
+        )
 
     async def _async_remove_identity_provider(
         self, provider: OidcAuthProvider, entry_id: str, title: str
     ) -> None:
         """Remove an identity provider from the engine."""
         users = await provider.async_remove_identity_provider(entry_id)
-        self._registered.pop(entry_id, None)
-        self._disabled_sessions_ended.discard(entry_id)
-        ir.async_delete_issue(
-            self.hass, DOMAIN, f"invalid_identity_provider_{entry_id}"
-        )
+        ir.async_delete_issue(self.hass, DOMAIN, _invalid_issue_id(entry_id))
         if users:
             self._async_create_removed_issue(entry_id, title, users)
 
@@ -291,21 +279,6 @@ class _IdentityProviderBridge:
             is_fixable=False,
             severity=ir.IssueSeverity.WARNING,
             translation_key="identity_providers_disabled",
-        )
-
-    @callback
-    def _async_create_invalid_issue(
-        self, title: str, entry_domain: str, entry_id: str
-    ) -> None:
-        """Create an invalid identity provider repair issue."""
-        ir.async_create_issue(
-            self.hass,
-            DOMAIN,
-            f"invalid_identity_provider_{entry_id}",
-            is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key="invalid_identity_provider",
-            translation_placeholders={"title": title, "domain": entry_domain},
         )
 
     @callback

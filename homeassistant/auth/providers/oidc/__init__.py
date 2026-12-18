@@ -151,13 +151,6 @@ class OidcAuthProvider(AuthProvider):
         """Return a child identity provider."""
         return self._children.get(provider_id)
 
-    @property
-    def identity_provider_ids(self) -> frozenset[str]:
-        """Return registered identity provider IDs."""
-        if self.data is None:
-            return frozenset()
-        return frozenset(self.data.records)
-
     @callback
     @override
     def async_can_start_login(self, context: AuthFlowContext) -> bool:
@@ -219,6 +212,15 @@ class OidcAuthProvider(AuthProvider):
         data = await self.async_get_data()
 
         async with self._config_lock:
+            child = self._children.get(idp_id)
+            # Activating again would abort the logins in flight for nothing.
+            if (
+                child is not None
+                and child.active
+                and child.name == title
+                and child.spec == validated
+            ):
+                return
             record = data.records.get(idp_id)
             if record is not None and record.trust_key != key:
                 await self.async_end_identity_provider_sessions(idp_id)

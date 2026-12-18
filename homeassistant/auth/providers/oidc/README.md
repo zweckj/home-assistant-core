@@ -68,7 +68,7 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 
 - The trust key is a digest of the client ID, client secret, issuer and scopes. The account name claim only labels an identity, so it is left out and changing it keeps sessions. Rotating the client secret does end them.
 - Ending the sessions of an identity provider removes every Home Assistant refresh token of its credentials, through the same path an ordinary revocation takes, so open connections close with it.
-- Flows capture the configuration generation when they start and abort `configuration_changed` when it moved before they finish. Suspending bumps the generation too.
+- Flows capture the configuration generation when they start and abort `configuration_changed` when it moved before they finish. Suspending bumps the generation too. Registering a spec and title the active child already has changes nothing, so reloading an unchanged entry keeps the logins in flight.
 - Removal suspends the child first, so logins in flight abort, then collects the users left without another login, ends the sessions, removes the credentials and drops the registry record. After startup, registry records without a config entry are removed the same way.
 - An authorization code is refused once its provider is gone. A refresh token used for the first time while its child is suspended or dormant is refused as well, so a code minted before the suspension cannot start a session. Tokens that were already used keep working while the integration loads.
 

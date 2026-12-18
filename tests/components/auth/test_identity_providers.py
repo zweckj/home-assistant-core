@@ -18,7 +18,11 @@ from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 from pytest_homeassistant.typing import ClientSessionGenerator
 
 from homeassistant import auth, config_entries
-from homeassistant.auth.providers.oidc import OidcAuthProvider, async_get_provider
+from homeassistant.auth.providers.oidc import (
+    OidcAuthProvider,
+    OidcIdentityProvider,
+    async_get_provider,
+)
 from homeassistant.components.auth import (
     IdentityProvider,
     OpenIDConnect,
@@ -233,56 +237,53 @@ async def test_reregisters_on_title_and_data_change_and_skips_unchanged(
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    with patch.object(
-        root,
-        "async_register_identity_provider",
-        wraps=root.async_register_identity_provider,
-    ) as register:
-        hass.config_entries.async_update_entry(entry, title="New title")
-        await hass.async_block_till_done()
-        hass.config_entries.async_update_entry(entry, data={"client_id": "new-client"})
-        await hass.async_block_till_done()
-        assert register.call_count == 2
-        register.reset_mock()
-        hass.config_entries.async_update_entry(entry, options={"unrelated": True})
-        await hass.async_block_till_done()
+    child = root.async_get_child_provider(entry.entry_id)
+    assert isinstance(child, OidcIdentityProvider)
+    generation = child.generation
 
-    register.assert_not_called()
+    hass.config_entries.async_update_entry(entry, title="New title")
+    await hass.async_block_till_done()
+    hass.config_entries.async_update_entry(entry, data={"client_id": "new-client"})
+    await hass.async_block_till_done()
+    assert child.generation == generation + 2
+    assert child.name == "New title"
+
+    # Activating again would abort the logins in flight.
+    hass.config_entries.async_update_entry(entry, options={"unrelated": True})
+    await hass.async_block_till_done()
+    assert child.generation == generation + 2
 
 
-async def test_disabled_entry_ends_sessions_once_per_transition(
+async def test_disabling_an_entry_ends_its_sessions(
     hass: HomeAssistant,
     aiohttp_client: ClientSessionGenerator,
     aioclient_mock: AiohttpClientMocker,
 ) -> None:
-    """Test disabling ends sessions once per disabled transition."""
+    """Test every time an entry is disabled, its sessions end."""
     await _setup_auth_with_oidc(hass, aiohttp_client, aioclient_mock)
     entry = _entry()
     entry.add_to_hass(hass)
     _mock_platform(hass)
-    root = _root(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    child = _root(hass).async_get_child_provider(entry.entry_id)
+    assert child is not None
+    user = await hass.auth.async_create_user("Alice")
+    credentials = child.async_create_credentials({"issuer": ISSUER, "subject": "sub"})
+    await hass.auth.async_link_user(user, credentials)
 
-    with patch.object(
-        root,
-        "async_end_identity_provider_sessions",
-        wraps=root.async_end_identity_provider_sessions,
-    ) as end_sessions:
+    for _ in range(2):
+        refresh_token = await hass.auth.async_create_refresh_token(
+            user, CLIENT_ID, credential=credentials
+        )
         await hass.config_entries.async_set_disabled_by(
             entry.entry_id, ConfigEntryDisabler.USER
         )
         await hass.async_block_till_done()
-        hass.config_entries.async_update_entry(entry, title="Disabled title")
-        await hass.async_block_till_done()
+
+        assert hass.auth.async_get_refresh_token(refresh_token.id) is None
         await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
         await hass.async_block_till_done()
-        await hass.config_entries.async_set_disabled_by(
-            entry.entry_id, ConfigEntryDisabler.USER
-        )
-        await hass.async_block_till_done()
-
-    assert end_sessions.call_count == 2
 
 
 async def test_removal_creates_issue_for_users_left_without_login(
@@ -337,7 +338,7 @@ async def test_removal_when_platform_unknown(
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert entry.entry_id not in root.identity_provider_ids
+    assert root.async_get_child_provider(entry.entry_id) is None
 
 
 async def test_invalid_spec_issue_created_and_cleared(
@@ -403,7 +404,7 @@ async def test_custom_integration_is_ignored(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert entry.entry_id not in _root(hass).identity_provider_ids
+    assert _root(hass).async_get_child_provider(entry.entry_id) is None
     assert "Ignoring the sign-in configuration of the custom integration" in (
         caplog.text
     )
@@ -424,7 +425,7 @@ async def test_orphan_cleanup_at_started(
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
     await hass.async_block_till_done()
 
-    assert "orphan" not in root.identity_provider_ids
+    assert root.async_get_child_provider("orphan") is None
 
 
 async def test_engine_missing_issue(

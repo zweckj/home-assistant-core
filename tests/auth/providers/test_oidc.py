@@ -1736,7 +1736,7 @@ async def test_remove_identity_provider_keeps_the_last_login_of_the_owner(
 
     assert removed == [owner]
     assert credentials in owner.credentials
-    assert IDP_ID not in provider.root.identity_provider_ids
+    assert provider.root.async_get_child_provider(IDP_ID) is None
 
 
 def test_config_schema_rejects_root_provider_id() -> None:
@@ -1771,7 +1771,7 @@ async def test_async_get_data_initializes_unloaded_root(hass: HomeAssistant) -> 
     data = await root.async_get_data()
 
     assert root.data is data
-    assert root.identity_provider_ids == frozenset()
+    assert not list(root.child_providers)
 
 
 async def test_child_basic_properties_and_dormant_errors(
@@ -1950,7 +1950,7 @@ async def test_root_remaining_lifecycle_branches(
     fresh = oidc_auth.OidcAuthProvider(
         hass, store, oidc_auth.CONFIG_SCHEMA({"type": PROVIDER_TYPE})
     )
-    assert fresh.identity_provider_ids == frozenset()
+    assert not list(fresh.child_providers)
 
     await provider.root.async_initialize()
     await provider.root.async_initialize()
