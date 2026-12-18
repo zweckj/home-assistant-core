@@ -409,6 +409,7 @@ class OidcAuthProvider(AuthProvider):
             )
         ]:
             await self.async_end_sessions(orphaned)
+            self._async_revoke_ended_sessions(orphaned)
 
         # One slow or failing identity provider must not hold up the others.
         children = [child for child in self._children.values() if child.active]
@@ -444,6 +445,16 @@ class OidcAuthProvider(AuthProvider):
                 "Ending %s OIDC session(s) that reached their deadline", len(expired)
             )
             await self.async_end_sessions(expired)
+            self._async_revoke_ended_sessions(expired)
+
+    @callback
+    def _async_revoke_ended_sessions(self, sessions: list[OidcSession]) -> None:
+        """Revoke ended sessions with the last client of their identity provider."""
+        for session in sessions:
+            child = self._children.get(session.idp_id)
+            _revoke_refresh_tokens(
+                self.hass, child.revocation_client if child else None, [session]
+            )
 
     async def async_end_sessions(self, sessions: list[OidcSession]) -> None:
         """Drop sessions and every Home Assistant token that depends on them."""
@@ -850,13 +861,13 @@ class OidcIdentityProvider(AuthProvider):
                 return
             async with self.session_lock:
                 # A login may have replaced a session while it was refreshed.
-                await self.root.async_end_sessions(
-                    [
-                        session
-                        for session in expired
-                        if self._async_session_is_current(data, session)
-                    ]
-                )
+                ended = [
+                    session
+                    for session in expired
+                    if self._async_session_is_current(data, session)
+                ]
+                await self.root.async_end_sessions(ended)
+        _revoke_refresh_tokens(self.hass, self.revocation_client, ended)
 
     async def async_revalidate_session(
         self, data: OidcStore, session: OidcSession
@@ -972,6 +983,7 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         self._attempt: _Attempt | None = None
         self._code: str | None = None
         self._error: str | None = None
+        self._iss: str | None = None
 
     @override
     async def async_step_init(
@@ -1021,6 +1033,7 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if user_input is not None:
             self._code = user_input.get("code")
             self._error = user_input.get("error")
+            self._iss = user_input.get("iss")
         return self.async_external_step_done(next_step_id="finish")
 
     async def async_step_finish(
@@ -1037,6 +1050,12 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if not provider.async_is_current(attempt.generation):
             return self.async_abort(reason="configuration_changed")
         client = attempt.client
+
+        try:
+            await client.async_verify_authorization_issuer(self._iss)
+        except OidcError as err:
+            _LOGGER.error("Refusing the authorization response: %s", err)
+            return self.async_abort(reason="authorize_failed")
 
         try:
             tokens = await client.async_exchange_code(

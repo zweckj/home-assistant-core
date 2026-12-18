@@ -24,6 +24,8 @@ GROUPS_CLAIM: Final = "groups"
 DISCOVERY_PATH: Final = "/.well-known/openid-configuration"
 
 HTTP_TIMEOUT: Final = 30
+# Discovery documents and key sets are a few KiB; anything far larger is refused.
+MAX_RESPONSE_BYTES: Final = 256 * 1024
 
 DISCOVERY_CACHE_TTL: Final = 3600
 JWKS_CACHE_TTL: Final = 3600
