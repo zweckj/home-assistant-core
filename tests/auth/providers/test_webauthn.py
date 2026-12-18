@@ -10,6 +10,7 @@ from pytest_homeassistant.common import CLIENT_ID
 from webauthn.helpers.bytes_to_base64url import bytes_to_base64url
 from webauthn.helpers.exceptions import InvalidAuthenticationResponse
 
+from homeassistant.auth import LastLoginMethodError
 from homeassistant.auth.models import AuthFlowContext, Credentials, User
 from homeassistant.auth.providers import webauthn
 from homeassistant.core import HomeAssistant
@@ -18,6 +19,9 @@ from homeassistant.data_entry_flow import FlowResultType
 
 ORIGIN = "https://ha.example.com"
 CONTEXT = AuthFlowContext(ip_address=ip_address("192.168.1.10"))
+
+# Alice isn't the owner, who can't remove their last login.
+pytestmark = pytest.mark.usefixtures("hass_owner_user")
 STEP_UP_CONTEXT = AuthFlowContext(ip_address=ip_address("192.168.1.10"), origin=ORIGIN)
 RELYING_PARTY = webauthn._RelyingParty("ha.example.com", ORIGIN)
 
@@ -282,7 +286,7 @@ async def test_last_passkey_guard_ignores_passkeys_for_unserved_relying_parties(
     user, _ = await _linked_user(hass, provider, "live-key")
     await _add_passkey(hass, provider, user, "stale-key", rp_id="old.example.com")
 
-    with pytest.raises(webauthn.LastLoginMethodError):
+    with pytest.raises(LastLoginMethodError):
         await provider.async_delete_credential(user, "live-key")
 
     await provider.async_delete_credential(user, "stale-key")
@@ -297,7 +301,7 @@ async def test_last_passkey_guard_ignores_passkeys_for_unserved_relying_parties(
         pytest.param("old.example.com", False, id="unserved"),
     ],
 )
-async def test_can_login_with_credentials_needs_a_usable_passkey(
+async def test_fallback_login_needs_a_usable_passkey(
     hass: HomeAssistant,
     provider: webauthn.WebAuthnProvider,
     rp_id: str,
@@ -308,7 +312,7 @@ async def test_can_login_with_credentials_needs_a_usable_passkey(
     user = await hass.auth.async_create_user("Alice")
     credentials = await _add_passkey(hass, provider, user, "credential-1", rp_id)
 
-    assert provider.async_can_login_with_credentials(credentials) is expected
+    assert provider.async_is_fallback_login(credentials) is expected
     assert hass.auth.async_has_other_login_method(user) is expected
 
 

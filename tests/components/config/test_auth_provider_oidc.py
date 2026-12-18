@@ -430,6 +430,39 @@ async def test_unlink_needs_another_way_in(
     assert credentials in user.credentials
 
 
+async def test_unlink_keeps_the_last_login_of_the_owner(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    oidc_provider: OidcAuthProvider,
+) -> None:
+    """Test the auth core refusal is answered when another removal won the race."""
+    user = await hass.auth.async_create_user("Alice")
+    credentials = await _link(hass, oidc_provider, user)
+    user.is_owner = True
+    refresh_token = await hass.auth.async_create_refresh_token(
+        user, TEST_CLIENT_ID, credential=credentials
+    )
+    client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+
+    # The check of the command still saw the login that was removed meanwhile.
+    with patch.object(
+        hass.auth, "async_has_other_login_method", side_effect=[True, False]
+    ):
+        await client.send_json_auto_id(
+            {
+                "type": "config/auth_provider/oidc/unlink",
+                "credential_id": credentials.id,
+            }
+        )
+        result = await client.receive_json()
+
+    assert not result["success"]
+    assert result["error"]["code"] == "no_other_login"
+    assert credentials in user.credentials
+
+
 async def test_unlink_counts_any_other_configured_login(
     hass: HomeAssistant,
     hass_ws_client: WebSocketGenerator,

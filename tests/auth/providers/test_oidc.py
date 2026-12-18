@@ -2270,6 +2270,7 @@ async def test_revalidation_cannot_restore_removed_credentials(
     provider: OidcProvider,
 ) -> None:
     """Test an in-flight refresh cannot restore an explicitly removed session."""
+    await manager.async_create_user("Owner")
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
@@ -2838,6 +2839,7 @@ async def test_removing_credentials_cannot_race_with_login_commit(
     provider: OidcProvider,
 ) -> None:
     """Test external revocation cannot let stale credentials restore a session."""
+    await manager.async_create_user("Owner")
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials({"subject": SUBJECT})
     await manager.async_link_user(user, credentials)
@@ -3439,7 +3441,7 @@ async def test_dormant_children_after_restart_validate_existing_tokens(
     assert isinstance(child, oidc_auth.OidcIdentityProvider)
     child.async_validate_refresh_token(link_token)
     assert not child.async_can_start_login({})
-    assert not child.async_can_login_with_credentials(link_credentials)
+    assert not child.async_is_fallback_login(link_credentials)
     with pytest.raises(OidcError):
         child.async_client()
 
@@ -3521,6 +3523,7 @@ async def test_remove_identity_provider_suspends_revokes_and_reports_locked_user
     )
     aioclient_mock.post(f"{ISSUER}/revoke", status=200)
     await provider.child.async_client().async_metadata()
+    await manager.async_create_user("Owner")
     locked = await manager.async_create_user("Locked")
     kept = await manager.async_create_user("Kept")
     locked_credentials = provider.child.async_create_credentials(
@@ -3848,6 +3851,24 @@ def test_store_remove_record_prunes_its_sessions(hass: HomeAssistant) -> None:
     assert "first" not in store.sessions
     assert "second" in store.sessions
     schedule_save.assert_called_once()
+
+
+async def test_remove_identity_provider_keeps_the_last_login_of_the_owner(
+    manager: auth.AuthManager, provider: OidcProvider
+) -> None:
+    """Test the owner's only login stays, as the auth core refuses to remove it."""
+    owner = await manager.async_create_user("Owner")
+    assert owner.is_owner
+    credentials = provider.child.async_create_credentials(
+        {"issuer": ISSUER, "subject": "owner"}
+    )
+    await manager.async_link_user(owner, credentials)
+
+    removed = await provider.root.async_remove_identity_provider(IDP_ID)
+
+    assert removed == [owner]
+    assert credentials in owner.credentials
+    assert IDP_ID not in provider.root.identity_provider_ids
 
 
 def test_config_schema_rejects_root_provider_id() -> None:
