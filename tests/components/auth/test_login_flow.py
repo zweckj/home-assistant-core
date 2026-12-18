@@ -1,6 +1,7 @@
 """Tests for the login flow."""
 
 import asyncio
+from dataclasses import asdict
 from http import HTTPStatus
 import json
 from typing import Any
@@ -19,6 +20,7 @@ from webauthn.helpers.structs import CredentialDeviceType
 from yarl import URL
 
 from homeassistant.auth import AuthManagerFlowManager
+from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
 from homeassistant.components.auth import indieauth
 from homeassistant.core import HomeAssistant
@@ -1158,31 +1160,35 @@ async def test_login_flow_records_the_browser_origin(
     assert hass.auth.login_flow.async_get(flow_id)["context"]["origin"] == expected
 
 
-async def test_webauthn_login_requires_linked_credentials(
+async def test_webauthn_login_requires_a_registered_passkey(
     hass: HomeAssistant, aiohttp_client: ClientSessionGenerator
 ) -> None:
-    """Test an orphaned passkey fails cleanly and a linked passkey can sign in."""
+    """Test an unknown passkey fails cleanly and a registered passkey can sign in."""
     origin = "https://ha.example.com"
     await async_process_ha_core_config(hass, {"external_url": origin})
     client = await async_setup_auth(hass, aiohttp_client, [{"type": "webauthn"}])
     provider = hass.auth.get_auth_provider("webauthn", None)
     assert isinstance(provider, WebAuthnProvider)
-    assert provider.data is not None
     user = await hass.auth.async_create_user("Alice")
-    existing_users = await hass.auth.async_get_users()
     raw_credential_id = b"credential-1"
     credential_id = bytes_to_base64url(raw_credential_id)
-    await provider.data.async_add_credential(
-        user.id,
-        WebAuthnCredential(
-            credential_id=credential_id,
-            rp_id="ha.example.com",
-            credential_public_key=bytes_to_base64url(b"public-key"),
-            sign_count=0,
-            credential_device_type=CredentialDeviceType.MULTI_DEVICE,
-            credential_backed_up=True,
-        ),
-    )
+
+    def passkey(credential_id: str) -> Credentials:
+        return provider.async_create_credentials(
+            asdict(
+                WebAuthnCredential(
+                    credential_id=credential_id,
+                    rp_id="ha.example.com",
+                    credential_public_key=bytes_to_base64url(b"public-key"),
+                    sign_count=0,
+                )
+            )
+        )
+
+    # Another passkey, so the login screen offers passkeys at all.
+    await hass.auth.async_link_user(user, passkey("credential-other"))
+    await provider.async_initialize()
+    existing_users = await hass.auth.async_get_users()
 
     response = await client.post(
         "/auth/login_flow",
@@ -1231,16 +1237,13 @@ async def test_webauthn_login_requires_linked_credentials(
         assert step["type"] == "form"
         assert step["errors"] == {"base": "invalid_auth"}
         assert "result" not in step
-        assert user.credentials == []
-        assert await hass.auth.async_get_users() == existing_users
+        verify.assert_not_called()
 
-        credentials = provider.async_create_credentials(
-            {"user_id": user.id, "credential_id": credential_id}
-        )
+        credentials = passkey(credential_id)
         await hass.auth.async_link_user(user, credentials)
         response = await client.post(flow_url, json=login_input)
 
-    assert verify.call_count == 2
+    assert verify.call_count == 1
     assert response.status == HTTPStatus.OK
     step = await response.json()
     assert step["type"] == "create_entry"
@@ -1254,4 +1257,4 @@ async def test_webauthn_login_requires_linked_credentials(
     )
     assert response.status == HTTPStatus.OK
     assert await hass.auth.async_get_users() == existing_users
-    assert user.credentials == [credentials]
+    assert credentials.data["sign_count"] == 1
