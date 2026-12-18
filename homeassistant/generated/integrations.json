@@ -5379,15 +5379,29 @@
     },
     "github": {
       "name": "GitHub",
-      "integration_type": "service",
-      "categories": [
-        "computers_network.cloud_developer_tools"
-      ],
-      "connectivity": [
-        "cloud"
-      ],
-      "config_flow": true,
-      "iot_class": "cloud_polling"
+      "integrations": {
+        "github": {
+          "integration_type": "service",
+          "config_flow": true,
+          "iot_class": "cloud_polling",
+          "categories": [
+            "computers_network.cloud_developer_tools"
+          ],
+          "connectivity": [
+            "cloud"
+          ],
+          "name": "GitHub"
+        },
+        "github_sign_in": {
+          "integration_type": "service",
+          "config_flow": true,
+          "iot_class": "cloud_polling",
+          "categories": [
+            "computers_network.cloud_developer_tools"
+          ],
+          "name": "GitHub Sign-In"
+        }
+      }
     },
     "gitlab_ci": {
       "name": "GitLab-CI",
@@ -5632,6 +5646,15 @@
             "cloud"
           ],
           "name": "Google Pub/Sub"
+        },
+        "google_sign_in": {
+          "integration_type": "service",
+          "config_flow": true,
+          "iot_class": "cloud_polling",
+          "categories": [
+            "computers_network.cloud_developer_tools"
+          ],
+          "name": "Google Sign-In"
         },
         "google_sheets": {
           "integration_type": "service",
@@ -9285,6 +9308,24 @@
             "cloud"
           ],
           "name": "Microsoft Text-to-Speech (TTS)"
+        },
+        "microsoft_account_sign_in": {
+          "integration_type": "service",
+          "config_flow": true,
+          "iot_class": "cloud_polling",
+          "categories": [
+            "computers_network.cloud_developer_tools"
+          ],
+          "name": "Microsoft Account Sign-In"
+        },
+        "microsoft_entra_id_sign_in": {
+          "integration_type": "service",
+          "config_flow": true,
+          "iot_class": "cloud_polling",
+          "categories": [
+            "computers_network.cloud_developer_tools"
+          ],
+          "name": "Microsoft Entra ID Sign-In"
         },
         "onedrive": {
           "integration_type": "service",

@@ -8,6 +8,8 @@
     "azure_service_bus",
     "azure_storage",
     "microsoft",
+    "microsoft_account_sign_in",
+    "microsoft_entra_id_sign_in",
     "onedrive",
     "onedrive_for_business",
     "xbox"

@@ -723,6 +723,8 @@ AGENTS.md @home-assistant/core
 /tests/components/gios/ @bieniu
 /homeassistant/components/github/ @timmo001 @ludeeus
 /tests/components/github/ @timmo001 @ludeeus
+/homeassistant/components/github_sign_in/ @zweckj
+/tests/components/github_sign_in/ @zweckj
 /homeassistant/components/glances/ @engrbm87
 /tests/components/glances/ @engrbm87
 /homeassistant/components/go2rtc/ @home-assistant/core
@@ -755,6 +757,8 @@ AGENTS.md @home-assistant/core
 /tests/components/google_photos/ @allenporter
 /homeassistant/components/google_sheets/ @tkdrob
 /tests/components/google_sheets/ @tkdrob
+/homeassistant/components/google_sign_in/ @zweckj
+/tests/components/google_sign_in/ @zweckj
 /homeassistant/components/google_tasks/ @allenporter
 /tests/components/google_tasks/ @allenporter
 /homeassistant/components/google_travel_time/ @eifinger @tronikos
@@ -1255,6 +1259,10 @@ AGENTS.md @home-assistant/core
 /tests/components/microbees/ @microBeesTech
 /homeassistant/components/microsoft/ @mib1185
 /tests/components/microsoft/ @mib1185
+/homeassistant/components/microsoft_account_sign_in/ @zweckj
+/tests/components/microsoft_account_sign_in/ @zweckj
+/homeassistant/components/microsoft_entra_id_sign_in/ @zweckj
+/tests/components/microsoft_entra_id_sign_in/ @zweckj
 /homeassistant/components/midea/ @chemelli74 @rokam
 /tests/components/midea/ @chemelli74 @rokam
 /homeassistant/components/miele/ @astrandb

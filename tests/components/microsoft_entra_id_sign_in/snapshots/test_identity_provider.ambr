@@ -1,0 +1,52 @@
+# serializer version: 1
+# name: test_get_identity_provider[link]
+  dict({
+    'accounts': <AccountPolicy.LINK: 'link'>,
+    'allow_insecure_transport': False,
+    'client_id': 'client-id',
+    'client_secret': 'client-secret',
+    'protocol': dict({
+      'account_name_claim': 'preferred_username',
+      'admin_group': None,
+      'display_name_claim': 'name',
+      'issuer': 'https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0',
+      'required_claims': dict({
+        'tid': dict({
+          'value': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        }),
+      }),
+      'scopes': tuple(
+        'openid',
+        'profile',
+      ),
+      'username_claim': 'preferred_username',
+    }),
+    'revalidate_interval': None,
+  })
+# ---
+# name: test_get_identity_provider[provision-admin-group]
+  dict({
+    'accounts': <AccountPolicy.PROVISION: 'provision'>,
+    'allow_insecure_transport': False,
+    'client_id': 'client-id',
+    'client_secret': 'client-secret',
+    'protocol': dict({
+      'account_name_claim': 'preferred_username',
+      'admin_group': 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+      'display_name_claim': 'name',
+      'issuer': 'https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0',
+      'required_claims': dict({
+        'tid': dict({
+          'value': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        }),
+      }),
+      'scopes': tuple(
+        'openid',
+        'profile',
+        'offline_access',
+      ),
+      'username_claim': 'preferred_username',
+    }),
+    'revalidate_interval': datetime.timedelta(seconds=3600),
+  })
+# ---
