@@ -14,6 +14,7 @@ audited OIDC/OAuth2 engine; integrations only need to provide their spec.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 import json
 import time
 from typing import Any
@@ -38,21 +39,60 @@ from homeassistant.auth.providers.oidc.client import (
 from homeassistant.components.auth.identity_providers import LOGIN_CALLBACK_PATH
 from homeassistant.core import HomeAssistant
 
-_KEY_ID = "test-key"
-_SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KEY_ID = "test-key"
+SUBJECT = "user-1234"
 
 
-def _jwks() -> dict[str, Any]:
-    """Return the fake provider key set."""
-    key = json.loads(RSAAlgorithm.to_jwk(_SIGNING_KEY.public_key()))
-    key |= {"kid": _KEY_ID, "alg": "RS256", "use": "sig"}
-    return {"keys": [key]}
+@cache
+def signing_key() -> rsa.RSAPrivateKey:
+    """Return the key the fake provider signs ID tokens with."""
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
-@dataclass
-class _NextToken:
-    nonce: str | None
-    claims: dict[str, Any]
+def jwk(**overrides: Any) -> dict[str, Any]:
+    """Return the public signing key as a JWK, leaving out members set to None."""
+    key = json.loads(RSAAlgorithm.to_jwk(signing_key().public_key()))
+    key |= {"kid": KEY_ID, "alg": "RS256", "use": "sig"} | overrides
+    return {name: value for name, value in key.items() if value is not None}
+
+
+def discovery_document(base_url: str, **overrides: Any) -> dict[str, Any]:
+    """Return the discovery document of a provider at this URL."""
+    return {
+        "issuer": base_url,
+        "authorization_endpoint": f"{base_url}/authorize",
+        "token_endpoint": f"{base_url}/token",
+        "jwks_uri": f"{base_url}/jwks",
+        "userinfo_endpoint": f"{base_url}/userinfo",
+        "id_token_signing_alg_values_supported": ["RS256"],
+    } | overrides
+
+
+def make_id_token(
+    issuer: str,
+    client_id: str,
+    *,
+    key: rsa.RSAPrivateKey | None = None,
+    algorithm: str = "RS256",
+    **claims: Any,
+) -> str:
+    """Return a signed ID token, leaving out claims set to None."""
+    now = int(time.time())
+    token_claims: dict[str, Any] = {
+        "iss": issuer,
+        "sub": SUBJECT,
+        "aud": client_id,
+        "exp": now + 3600,
+        "iat": now,
+        "preferred_username": "alice",
+        "name": "Alice",
+    } | claims
+    return jwt.encode(
+        {name: value for name, value in token_claims.items() if value is not None},
+        key or signing_key(),
+        algorithm=algorithm,
+        headers={"kid": KEY_ID},
+    )
 
 
 class FakeOpenIDProvider:
@@ -64,80 +104,33 @@ class FakeOpenIDProvider:
         issuer: str,
         *,
         client_id: str = CLIENT_ID,
-        discovery_url: str | None = None,
-        authorization_endpoint: str | None = None,
-        token_endpoint: str | None = None,
-        jwks_uri: str | None = None,
-        userinfo_endpoint: str | None = None,
     ) -> None:
         """Initialize the provider and register HTTP mocks."""
         self.issuer = issuer
         self.client_id = client_id
-        self.discovery_url = (
-            discovery_url or f"{issuer}/.well-known/openid-configuration"
+        self._next_claims: dict[str, Any] = {}
+        aioclient_mock.get(
+            f"{issuer}/.well-known/openid-configuration",
+            json=discovery_document(issuer),
         )
-        self.authorization_endpoint = authorization_endpoint or f"{issuer}/authorize"
-        self.token_endpoint = token_endpoint or f"{issuer}/token"
-        self.jwks_uri = jwks_uri or f"{issuer}/jwks"
-        self.userinfo_endpoint = userinfo_endpoint or f"{issuer}/userinfo"
-        self._next_token: _NextToken | None = None
-        aioclient_mock.get(self.discovery_url, json=self.discovery_document())
-        aioclient_mock.get(self.jwks_uri, json=_jwks())
-        aioclient_mock.post(self.token_endpoint, side_effect=self._async_token)
-
-    def discovery_document(self) -> dict[str, Any]:
-        """Return the discovery document."""
-        return {
-            "issuer": self.issuer,
-            "authorization_endpoint": self.authorization_endpoint,
-            "token_endpoint": self.token_endpoint,
-            "jwks_uri": self.jwks_uri,
-            "userinfo_endpoint": self.userinfo_endpoint,
-            "id_token_signing_alg_values_supported": ["RS256"],
-        }
+        aioclient_mock.get(f"{issuer}/jwks", json={"keys": [jwk()]})
+        aioclient_mock.post(f"{issuer}/token", side_effect=self._async_token)
 
     def set_next_token(self, *, nonce: str, **claims: Any) -> None:
         """Set the ID token claims returned by the next token request."""
-        self._next_token = _NextToken(nonce, claims)
-
-    def make_id_token(
-        self,
-        *,
-        nonce: str | None = None,
-        iss: str | None = None,
-        **claims: Any,
-    ) -> str:
-        """Return a signed ID token."""
-        now = int(time.time())
-        token_claims: dict[str, Any] = {
-            "iss": iss or self.issuer,
-            "sub": "user-1234",
-            "aud": self.client_id,
-            "exp": now + 3600,
-            "iat": now,
-            "nonce": nonce,
-            "preferred_username": "alice",
-            "name": "Alice",
-        } | claims
-        return jwt.encode(
-            {key: value for key, value in token_claims.items() if value is not None},
-            _SIGNING_KEY,
-            algorithm="RS256",
-            headers={"kid": _KEY_ID},
-        )
+        self._next_claims = {"nonce": nonce, **claims}
 
     async def _async_token(
         self, method: str, url: URL, data: Any
     ) -> AiohttpClientMockResponse:
         """Return the queued token response."""
-        token = self._next_token or _NextToken(None, {})
-        self._next_token = None
+        claims, self._next_claims = self._next_claims, {}
         return AiohttpClientMockResponse(
             method=method,
             url=url,
             json={
                 "access_token": "idp-access-token",
-                "id_token": self.make_id_token(nonce=token.nonce, **token.claims),
+                "id_token": make_id_token(self.issuer, self.client_id, **claims),
                 "refresh_token": "idp-refresh-token",
                 "token_type": "Bearer",
             },
@@ -206,7 +199,7 @@ class FakeOAuth2ProfileProvider:
         self.authorize_url = authorize_url
         self.token_url = token_url
         self.profile_url = profile_url
-        self.profile = dict(profile or {"id": "user-1234", "login": "alice"})
+        self.profile = dict(profile or {"id": SUBJECT, "login": "alice"})
         aioclient_mock.post(
             self.token_url,
             json={"access_token": "profile-access-token", "token_type": "Bearer"},
@@ -224,16 +217,15 @@ class FakeOAuth2ProfileProvider:
         return AiohttpClientMockResponse(method=method, url=url, json=self.profile)
 
 
-def _state_and_nonce(url: str) -> tuple[str, str | None]:
-    """Return the state and optional nonce from an external step URL."""
-    parsed = URL(url)
-    return parsed.query["state"], parsed.query.get("nonce")
-
-
 async def _start_flow(
-    client: TestClient, idp_id: str, *, access_token: str | None
-) -> tuple[str, str | None]:
-    """Start a login or link flow and return state and nonce."""
+    client: TestClient,
+    idp_id: str,
+    fake: FakeOpenIDProvider | FakeOAuth2ProfileProvider,
+    claims: dict[str, Any],
+    *,
+    access_token: str | None,
+) -> str:
+    """Start a login or link flow, queue the provider's answer and return the state."""
     payload = {
         "client_id": CLIENT_ID,
         "handler": ["oidc", idp_id],
@@ -251,7 +243,12 @@ async def _start_flow(
     assert resp.status == 200
     step = await resp.json()
     assert step["type"] == "external"
-    return _state_and_nonce(step["url"])
+    query = URL(step["url"]).query
+    if isinstance(fake, FakeOpenIDProvider):
+        fake.set_next_token(nonce=query["nonce"], **claims)
+    elif claims:
+        fake.set_profile(**claims)
+    return query["state"]
 
 
 async def _finish_flow(client: TestClient, state: str) -> dict[str, Any]:
@@ -276,12 +273,7 @@ async def async_sign_in(
     **claims: Any,
 ) -> dict[str, Any]:
     """Drive a real identity provider sign-in flow and return the final flow JSON."""
-    state, nonce = await _start_flow(client, idp_id, access_token=None)
-    if isinstance(fake, FakeOpenIDProvider):
-        assert nonce is not None
-        fake.set_next_token(nonce=nonce, **claims)
-    elif claims:
-        fake.set_profile(**claims)
+    state = await _start_flow(client, idp_id, fake, claims, access_token=None)
     return await _finish_flow(client, state)
 
 
@@ -293,12 +285,7 @@ async def async_link(
     **claims: Any,
 ) -> dict[str, Any]:
     """Drive a real identity provider link flow and return the link response JSON."""
-    state, nonce = await _start_flow(client, idp_id, access_token=access_token)
-    if isinstance(fake, FakeOpenIDProvider):
-        assert nonce is not None
-        fake.set_next_token(nonce=nonce, **claims)
-    elif claims:
-        fake.set_profile(**claims)
+    state = await _start_flow(client, idp_id, fake, claims, access_token=access_token)
     step = await _finish_flow(client, state)
     resp = await client.post(
         "/auth/link_user",
