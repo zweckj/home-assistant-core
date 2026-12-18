@@ -436,7 +436,7 @@ class LoginFlowIndexView(LoginFlowBaseView):
                     "Authentication required", HTTPStatus.UNAUTHORIZED
                 )
             # A new identity is a lasting way in, so a bare session is not enough.
-            if not request.app[KEY_HASS].auth.async_consume_step_up(
+            if not request.app[KEY_HASS].auth.async_has_step_up(
                 request.get(KEY_HASS_REFRESH_TOKEN_ID)
             ):
                 return self.json_message("Step up required", HTTPStatus.FORBIDDEN)

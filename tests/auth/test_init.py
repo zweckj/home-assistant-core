@@ -1,6 +1,7 @@
 """Tests for the Home Assistant auth module."""
 
 import asyncio
+from contextlib import suppress
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -36,6 +37,8 @@ from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers import InvalidStepUpError
 from homeassistant.auth.providers.homeassistant import HassAuthProvider
 from homeassistant.core import CoreState, HassJob, HassJobType, HomeAssistant, callback
+from homeassistant.exceptions import StepUpRequired
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
 INVALID_SIGNING_KEY = b"invalid-signing-key-for-testing0"
@@ -1871,30 +1874,6 @@ async def test_has_other_login_method(mock_hass) -> None:
     assert manager.async_has_other_login_method(user, credentials) is False
 
 
-async def test_get_step_up_providers(mock_hass) -> None:
-    """Test only the providers a user can re-verify with are offered."""
-    manager = await auth.auth_manager_from_config(
-        mock_hass,
-        [{"type": "homeassistant"}, {"type": "insecure_example", "users": []}],
-        [],
-    )
-    hass_provider, example_provider = manager.auth_providers
-    user = MockUser().add_to_auth_manager(manager)
-
-    assert manager.async_get_step_up_providers(user) == []
-
-    # The example provider cannot re-verify anybody.
-    user.credentials.append(
-        example_provider.async_create_credentials({"username": "test-user"})
-    )
-    assert manager.async_get_step_up_providers(user) == []
-
-    user.credentials.append(
-        hass_provider.async_create_credentials({"username": "test-user"})
-    )
-    assert manager.async_get_step_up_providers(user) == [hass_provider]
-
-
 async def test_remove_refresh_tokens_for_credentials(mock_hass) -> None:
     """Test only the tokens issued for the given credentials are removed."""
     manager = await auth.auth_manager_from_config(
@@ -1964,6 +1943,52 @@ async def test_remove_refresh_tokens_for_detached_credentials(mock_hass) -> None
     assert manager.async_get_refresh_token(refresh_token.id) is None
 
 
+async def test_provider_initialization_is_not_swallowed_when_cancelled(
+    mock_hass: HomeAssistant,
+) -> None:
+    """Test only errors of a provider are logged, not a cancellation."""
+    with (
+        patch(
+            f"{_EXAMPLE_PROVIDER}.async_initialize",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await auth.auth_manager_from_config(
+            mock_hass, [{"type": "insecure_example", "users": []}], []
+        )
+
+
+async def test_get_step_up_providers(mock_hass) -> None:
+    """Test only the providers a user can re-verify with are offered."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass,
+        [{"type": "homeassistant"}, {"type": "insecure_example", "users": []}],
+        [],
+    )
+    hass_provider, example_provider = manager.auth_providers
+    user = MockUser().add_to_auth_manager(manager)
+
+    assert manager.async_get_step_up_providers(user) == []
+
+    # The example provider cannot re-verify anybody.
+    user.credentials.append(
+        example_provider.async_create_credentials({"username": "test-user"})
+    )
+    assert manager.async_get_step_up_providers(user) == []
+
+    user.credentials.append(
+        hass_provider.async_create_credentials({"username": "test-user"})
+    )
+    assert manager.async_get_step_up_providers(user) == [hass_provider]
+
+    # A provider is offered once, however many credentials of it the user has.
+    user.credentials.append(
+        hass_provider.async_create_credentials({"username": "second-user"})
+    )
+    assert manager.async_get_step_up_providers(user) == [hass_provider]
+
+
 async def test_step_up_proof_expires(
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
@@ -1977,18 +2002,142 @@ async def test_step_up_proof_expires(
         refresh_token_id, local_auth, {"password": "test-pass"}, None
     )
 
+    # The window covers several sensitive changes, not just one.
+    assert hass.auth.async_has_step_up(refresh_token_id)
+    assert hass.auth.async_has_step_up(refresh_token_id)
+
     freezer.tick(auth.STEP_UP_VALIDITY)
 
-    assert not hass.auth.async_consume_step_up(refresh_token_id)
+    assert not hass.auth.async_has_step_up(refresh_token_id)
 
 
-async def test_step_up_needed_when_the_user_can_step_up(
-    hass: HomeAssistant, hass_access_token: str
+async def test_step_up_attempts_are_limited(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_access_token: str,
+    local_auth: HassAuthProvider,
 ) -> None:
-    """Test a fresh session alone does not count when the user can step up."""
-    refresh_token = hass.auth.async_validate_access_token(hass_access_token)
+    """Test a user only gets a few step up attempts at a time."""
+    await hass.async_add_executor_job(local_auth.data.add_auth, "admin", "test-pass")
+    refresh_token_id = hass.auth.async_validate_access_token(hass_access_token).id
 
-    assert not hass.auth.async_consume_step_up(refresh_token.id)
+    for _ in range(auth.STEP_UP_MAX_ATTEMPTS):
+        with pytest.raises(InvalidStepUpError):
+            await hass.auth.async_step_up(
+                refresh_token_id, local_auth, {"password": "wrong-pass"}, None
+            )
+    with (
+        patch.object(local_auth, "async_verify_step_up") as verify,
+        pytest.raises(InvalidStepUpError, match="Too many attempts"),
+    ):
+        await hass.auth.async_step_up(
+            refresh_token_id, local_auth, {"password": "test-pass"}, None
+        )
+    verify.assert_not_called()
+
+    freezer.tick(auth.STEP_UP_ATTEMPT_WINDOW)
+    await hass.auth.async_step_up(
+        refresh_token_id, local_auth, {"password": "test-pass"}, None
+    )
+    assert hass.auth.async_has_step_up(refresh_token_id)
+
+
+async def test_step_up_success_resets_the_attempts(
+    hass: HomeAssistant, hass_access_token: str, local_auth: HassAuthProvider
+) -> None:
+    """Test a successful step up gives the user their attempts back."""
+    refresh_token_id = hass.auth.async_validate_access_token(hass_access_token).id
+    outcomes = [
+        *[InvalidStepUpError("Wrong")] * (auth.STEP_UP_MAX_ATTEMPTS - 1),
+        None,
+        *[InvalidStepUpError("Wrong")] * (auth.STEP_UP_MAX_ATTEMPTS - 1),
+    ]
+
+    with patch.object(
+        local_auth, "async_verify_step_up", side_effect=outcomes
+    ) as verify:
+        for _ in outcomes:
+            with suppress(InvalidStepUpError):
+                await hass.auth.async_step_up(
+                    refresh_token_id, local_auth, {"password": "guess"}, None
+                )
+
+    assert verify.call_count == len(outcomes)
+
+
+async def test_step_up_attempts_count_in_parallel(
+    hass: HomeAssistant, hass_access_token: str, local_auth: HassAuthProvider
+) -> None:
+    """Test parallel step up attempts can't get past the budget."""
+    refresh_token_id = hass.auth.async_validate_access_token(hass_access_token).id
+    release = asyncio.Event()
+    verified = 0
+
+    async def slow_verify(*args: Any) -> None:
+        nonlocal verified
+        verified += 1
+        await release.wait()
+        raise InvalidStepUpError("Wrong")
+
+    with patch.object(local_auth, "async_verify_step_up", slow_verify):
+        attempts = [
+            hass.async_create_task(
+                hass.auth.async_step_up(
+                    refresh_token_id, local_auth, {"password": "guess"}, None
+                )
+            )
+            for _ in range(auth.STEP_UP_MAX_ATTEMPTS + 2)
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(*attempts, return_exceptions=True)
+
+    assert verified == auth.STEP_UP_MAX_ATTEMPTS
+    assert all(isinstance(result, InvalidStepUpError) for result in results)
+
+
+@pytest.mark.parametrize(
+    ("logins", "signed_in_with", "in_window"),
+    [
+        pytest.param(["homeassistant"], "homeassistant", True, id="password"),
+        pytest.param(
+            ["homeassistant", "trusted_networks"],
+            "trusted_networks",
+            False,
+            id="trusted-network-with-password",
+        ),
+        pytest.param(
+            ["trusted_networks"], "trusted_networks", True, id="trusted-network-only"
+        ),
+    ],
+)
+async def test_recent_sign_in_counts_when_it_verified_the_user(
+    mock_hass: HomeAssistant,
+    logins: list[str],
+    signed_in_with: str,
+    in_window: bool,
+) -> None:
+    """Test a recent sign in only counts when no provider could do better."""
+    manager = await auth.auth_manager_from_config(
+        mock_hass,
+        [
+            {"type": "homeassistant"},
+            {"type": "trusted_networks", "trusted_networks": ["192.168.0.0/24"]},
+        ],
+        [],
+    )
+    providers = {provider.type: provider for provider in manager.auth_providers}
+    user = MockUser().add_to_auth_manager(manager)
+    credentials = {
+        login: providers[login].async_create_credentials({"username": "test-user"})
+        for login in logins
+    }
+    user.credentials.extend(credentials.values())
+    refresh_token = await manager.async_create_refresh_token(
+        user, CLIENT_ID, credential=credentials[signed_in_with]
+    )
+
+    assert manager.async_has_step_up(refresh_token.id) is in_window
 
 
 async def test_step_up_falls_back_to_a_recent_sign_in(
@@ -1999,11 +2148,13 @@ async def test_step_up_falls_back_to_a_recent_sign_in(
         hass_admin_user, CLIENT_ID
     )
 
-    assert hass.auth.async_consume_step_up(refresh_token.id)
+    assert hass.auth.async_get_step_up_expiry(refresh_token.id) == (
+        refresh_token.created_at + auth.STEP_UP_VALIDITY
+    )
 
     freezer.tick(auth.STEP_UP_VALIDITY)
 
-    assert not hass.auth.async_consume_step_up(refresh_token.id)
+    assert not hass.auth.async_has_step_up(refresh_token.id)
 
 
 async def test_step_up_refuses_long_lived_access_token(
@@ -2021,20 +2172,62 @@ async def test_step_up_refuses_long_lived_access_token(
             refresh_token.id, local_auth, {"password": "test-pass"}, None
         )
     # Not even as a recent sign in for a user nothing can re-verify.
-    assert not hass.auth.async_consume_step_up(refresh_token.id)
+    assert not hass.auth.async_has_step_up(refresh_token.id)
 
 
-async def test_provider_initialization_is_not_swallowed_when_cancelled(
-    mock_hass: HomeAssistant,
+async def test_require_step_up(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, hass_admin_user: MockUser
 ) -> None:
-    """Test only errors of a provider are logged, not a cancellation."""
-    with (
-        patch(
-            f"{_EXAMPLE_PROVIDER}.async_initialize",
-            side_effect=asyncio.CancelledError,
+    """Test a signed in session is refused once its window closed."""
+    refresh_token = await hass.auth.async_create_refresh_token(
+        hass_admin_user, CLIENT_ID
+    )
+    hass.auth.async_require_step_up(refresh_token.id, "test/command")
+
+    freezer.tick(auth.STEP_UP_VALIDITY)
+
+    with pytest.raises(StepUpRequired):
+        hass.auth.async_require_step_up(refresh_token.id, "test/command")
+    with pytest.raises(StepUpRequired):
+        hass.auth.async_require_step_up(None, "test/command")
+
+
+@pytest.mark.parametrize(
+    ("system_generated", "token_type", "client_name", "name"),
+    [
+        pytest.param(
+            False,
+            auth_models.TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
+            "Script",
+            "Script",
+            id="long-lived-access-token",
         ),
-        pytest.raises(asyncio.CancelledError),
-    ):
-        await auth.auth_manager_from_config(
-            mock_hass, [{"type": "insecure_example", "users": []}], []
-        )
+        pytest.param(
+            True, auth_models.TOKEN_TYPE_SYSTEM, None, "Supervisor", id="supervisor"
+        ),
+    ],
+)
+async def test_require_step_up_is_deprecated_for_tokens(
+    hass: HomeAssistant,
+    issue_registry: ir.IssueRegistry,
+    system_generated: bool,
+    token_type: str,
+    client_name: str | None,
+    name: str,
+) -> None:
+    """Test tokens that can't step up still pass, raising a repair issue."""
+    user = MockUser(name="Supervisor", system_generated=system_generated).add_to_hass(
+        hass
+    )
+    refresh_token = await hass.auth.async_create_refresh_token(
+        user, client_name=client_name, token_type=token_type
+    )
+
+    hass.auth.async_require_step_up(refresh_token.id, "test/command")
+
+    issue = issue_registry.async_get_issue(
+        "auth", f"deprecated_token_step_up_{refresh_token.id}"
+    )
+    assert issue is not None
+    assert issue.breaks_in_ha_version == "2027.5.0"
+    assert issue.translation_placeholders == {"name": name, "action": "test/command"}

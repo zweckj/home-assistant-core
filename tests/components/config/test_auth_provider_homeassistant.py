@@ -4,13 +4,21 @@ from typing import Any
 from unittest.mock import patch
 
 from aiohttp import WSMsgType
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant.common import CLIENT_ID, MockUser
 from pytest_homeassistant.typing import WebSocketGenerator
 
-from homeassistant.auth.providers import homeassistant as prov_ha
+from homeassistant.auth import STEP_UP_MAX_ATTEMPTS, STEP_UP_VALIDITY
+from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.auth.models import (
+    TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
+    TOKEN_TYPE_SYSTEM,
+)
+from homeassistant.auth.providers import InvalidStepUpError, homeassistant as prov_ha
 from homeassistant.components.config import auth_provider_homeassistant as auth_ha
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 
 
 @pytest.fixture(autouse=True)
@@ -820,3 +828,233 @@ async def test_admin_change_username_no_cred(
     result = await client.receive_json()
     assert not result["success"], result
     assert result["error"]["code"] == "credentials_not_found"
+
+
+async def test_change_password_uses_up_the_verification_attempts(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test guessing the current password counts against the step-up attempts."""
+    client = await hass_ws_client(hass)
+    for msg_id in range(1, STEP_UP_MAX_ATTEMPTS + 1):
+        await client.send_json(
+            {
+                "id": msg_id,
+                "type": "config/auth_provider/homeassistant/change_password",
+                "current_password": "wrong-pass",
+                "new_password": "new-pass",
+            }
+        )
+        result = await client.receive_json()
+        assert result["error"]["code"] == "invalid_current_password"
+
+    refresh_token = hass.auth.async_validate_access_token(hass_access_token)
+    assert refresh_token is not None
+    with pytest.raises(InvalidStepUpError, match="Too many attempts"):
+        await hass.auth.async_step_up(
+            refresh_token.id, auth_provider, {"password": "test-pass"}, None
+        )
+
+
+async def test_used_up_verification_attempts_block_change_password(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test the current password isn't checked once the attempts are used up."""
+    refresh_token = hass.auth.async_validate_access_token(hass_access_token)
+    assert refresh_token is not None
+    for _ in range(STEP_UP_MAX_ATTEMPTS):
+        with pytest.raises(InvalidStepUpError):
+            await hass.auth.async_step_up(
+                refresh_token.id, auth_provider, {"password": "wrong-pass"}, None
+            )
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 1,
+            "type": "config/auth_provider/homeassistant/change_password",
+            "current_password": "test-pass",
+            "new_password": "new-pass",
+        }
+    )
+
+    result = await client.receive_json()
+    assert result["error"]["code"] == "invalid_current_password"
+    await auth_provider.async_validate_login("test-user", "test-pass")
+
+
+async def test_admin_change_password_needs_a_step_up(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    hass_owner_user: MockUser,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test an owner session can't reset its own password to step up with it."""
+    await auth_provider.async_add_auth("owner", "owner-pass")
+    credentials = await auth_provider.async_get_or_create_credentials(
+        {"username": "owner"}
+    )
+    await hass.auth.async_link_user(hass_owner_user, credentials)
+    refresh_token = await hass.auth.async_create_refresh_token(
+        hass_owner_user, CLIENT_ID, credential=credentials
+    )
+    client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+    # Long enough after signing in that only a step up counts.
+    freezer.tick(STEP_UP_VALIDITY)
+    reset = {
+        "type": "config/auth_provider/homeassistant/admin_change_password",
+        "user_id": hass_owner_user.id,
+        "password": "chosen-pass",
+    }
+
+    await client.send_json({"id": 5, **reset})
+    result = await client.receive_json()
+    assert result["error"]["code"] == "step_up_required"
+    await auth_provider.async_validate_login("owner", "owner-pass")
+
+    await hass.auth.async_step_up(
+        refresh_token.id, auth_provider, {"password": "owner-pass"}, None
+    )
+    await client.send_json({"id": 7, **reset})
+    assert (await client.receive_json())["success"]
+    await auth_provider.async_validate_login("owner", "chosen-pass")
+
+
+async def test_create_needs_a_step_up(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    hass_owner_user: MockUser,
+    owner_access_token: str,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test an owner session can't add a password to step up with after a while."""
+    client = await hass_ws_client(hass, owner_access_token)
+    freezer.tick(STEP_UP_VALIDITY)
+
+    await client.send_json(
+        {
+            "id": 5,
+            "type": "config/auth_provider/homeassistant/create",
+            "user_id": hass_owner_user.id,
+            "username": "owner",
+            "password": "chosen-pass",
+        }
+    )
+
+    result = await client.receive_json()
+    assert result["error"]["code"] == "step_up_required"
+    assert hass_owner_user.credentials == []
+    with pytest.raises(prov_ha.InvalidAuth):
+        await auth_provider.async_validate_login("owner", "chosen-pass")
+
+
+@pytest.mark.parametrize(
+    ("system_generated", "client_name", "token_type", "name"),
+    [
+        pytest.param(
+            False,
+            "Script",
+            TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
+            "Script",
+            id="long-lived-access-token",
+        ),
+        pytest.param(
+            True,
+            None,
+            TOKEN_TYPE_SYSTEM,
+            "Supervisor",
+            id="supervisor",
+        ),
+    ],
+)
+async def test_tokens_adding_passwords_is_deprecated(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    auth_provider: prov_ha.HassAuthProvider,
+    issue_registry: ir.IssueRegistry,
+    system_generated: bool,
+    client_name: str | None,
+    token_type: str,
+    name: str,
+) -> None:
+    """Test tokens that can't step up still add passwords, raising a repair issue."""
+    user = MockUser(
+        name="Supervisor",
+        system_generated=system_generated,
+        groups=[await hass.auth.async_get_group(GROUP_ID_ADMIN)],
+    ).add_to_hass(hass)
+    refresh_token = await hass.auth.async_create_refresh_token(
+        user,
+        client_name=client_name,
+        token_type=token_type,
+    )
+    client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+    target = MockUser().add_to_hass(hass)
+    freezer.tick(STEP_UP_VALIDITY)
+
+    await client.send_json(
+        {
+            "id": 5,
+            "type": "config/auth_provider/homeassistant/create",
+            "user_id": target.id,
+            "username": "new-user",
+            "password": "new-pass",
+        }
+    )
+
+    result = await client.receive_json()
+    assert result["success"], result
+    await auth_provider.async_validate_login("new-user", "new-pass")
+
+    issue = issue_registry.async_get_issue(
+        "auth", f"deprecated_token_step_up_{refresh_token.id}"
+    )
+    assert issue is not None
+    assert issue.breaks_in_ha_version == "2027.5.0"
+    assert issue.translation_placeholders == {
+        "name": name,
+        "action": "config/auth_provider/homeassistant/create",
+    }
+
+
+# The access token fixture links the password of the admin user.
+@pytest.mark.usefixtures("hass_access_token")
+async def test_delete_needs_a_step_up(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    auth_provider: prov_ha.HassAuthProvider,
+) -> None:
+    """Test a session that didn't use the password can't delete it to skip a step up."""
+    # Signed in without the password, like through a trusted network.
+    refresh_token = await hass.auth.async_create_refresh_token(
+        hass_admin_user, CLIENT_ID
+    )
+    client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+
+    await client.send_json(
+        {
+            "id": 5,
+            "type": "config/auth_provider/homeassistant/delete",
+            "username": "test-user",
+        }
+    )
+
+    result = await client.receive_json()
+    assert result["error"]["code"] == "step_up_required"
+    assert len(hass_admin_user.credentials) == 1
+    await auth_provider.async_validate_login("test-user", "test-pass")
