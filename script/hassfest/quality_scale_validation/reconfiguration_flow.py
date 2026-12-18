@@ -7,6 +7,7 @@ import ast
 
 from hassfest import ast_parse_module
 from hassfest.model import Config, Integration
+from script.hassfest.identity_provider import has_identity_provider_flow
 
 from . import has_base_class
 
@@ -47,6 +48,7 @@ def validate(
 
     if not (
         _has_step_reconfigure_function(config_flow)
+        or has_identity_provider_flow(config_flow)
         or _is_infrared_consumer_flow(config_flow)
     ):
         return [
