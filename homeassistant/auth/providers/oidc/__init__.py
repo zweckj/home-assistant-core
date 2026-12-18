@@ -36,6 +36,7 @@ from .client import (
     OidcError,
     OidcInvalidGrantError,
     OidcSignInError,
+    OidcSubjectChangedError,
     OidcTransientError,
     ProviderMetadata,
     TokenResponse,
@@ -868,8 +869,13 @@ class OidcIdentityProvider(AuthProvider):
         if tokens.id_token is not None:
             try:
                 claims = await client.async_verify_id_token(
-                    tokens.id_token, access_token=tokens.access_token
+                    tokens.id_token,
+                    access_token=tokens.access_token,
+                    expected_subject=session.subject,
                 )
+            except OidcSubjectChangedError:
+                _LOGGER.warning("Refreshed ID token no longer matches the OIDC session")
+                return True
             except OidcTransientError as err:
                 _LOGGER.debug("Could not verify the refreshed ID token yet: %s", err)
                 return time.time() >= session.revalidate_after
@@ -881,11 +887,6 @@ class OidcIdentityProvider(AuthProvider):
             if not self._async_session_is_current(data, session):
                 return False
             if claims is not None:
-                if claims["sub"] != session.subject:
-                    _LOGGER.warning(
-                        "Refreshed ID token no longer matches the OIDC session"
-                    )
-                    return True
                 await self._async_apply_refreshed_groups(protocol, session, claims)
             interval = spec.revalidate_interval or timedelta(
                 seconds=DEFAULT_REVALIDATE_INTERVAL
