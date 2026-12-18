@@ -126,7 +126,6 @@ def trust_key(spec: IdentityProvider) -> str:
         "protocol_type": "openid_connect",
         "protocol": {
             "issuer": spec.protocol.issuer,
-            "required_claims": {},
             "scopes": list(spec.protocol.scopes),
             "admin_group": None,
         },

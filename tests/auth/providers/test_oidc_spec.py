@@ -122,7 +122,7 @@ def test_trust_key_matches_the_provisioning_version() -> None:
     )
 
     assert trust_key(spec) == (
-        "d864e44e55953e75a0032c6c855c1e728ccb23392e58d914695a6b0389fb28aa"
+        "ab26b08103819703ccace6b364e65da63721c58adde60c72379a795cdfb4cd09"
     )
 
 
