@@ -326,7 +326,7 @@ async def test_oauth2_exchange_refuses_redirects(
     )
     client = _oauth2_client(hass)
 
-    with pytest.raises(OidcTokenError, match="307"):
+    with pytest.raises(OidcTokenError, match="redirects elsewhere"):
         await client.async_exchange_code(
             code="code",
             redirect_uri="https://ha.example.com/cb",

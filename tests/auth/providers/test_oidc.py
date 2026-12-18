@@ -12,6 +12,7 @@ import time
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiohttp import ClientError
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from freezegun.api import FrozenDateTimeFactory
 import jwt
@@ -42,6 +43,8 @@ from homeassistant.auth.providers.oidc.const import (
     DEFAULT_REVALIDATE_INTERVAL,
     DEFAULT_SCOPES,
     DEFAULT_USERNAME_CLAIM,
+    JWKS_REFETCH_COOLDOWN,
+    MAX_RESPONSE_BYTES,
     MIN_REVALIDATE_INTERVAL,
     PROVIDER_TYPE,
     REVALIDATE_CHECK_INTERVAL,
@@ -75,6 +78,7 @@ from tests.components.auth.common import (
     discovery_document,
     jwk,
     make_id_token,
+    signing_key,
 )
 
 ISSUER = "https://idp.example.com"
@@ -429,7 +433,7 @@ async def test_token_endpoint_does_not_follow_redirects(
         TOKEN_URL, status=307, headers={"Location": "http://evil.example.com/"}
     )
 
-    with pytest.raises(OidcTokenError, match=r"unusable response \(307\)"):
+    with pytest.raises(OidcTokenError, match="redirects elsewhere"):
         await client.async_refresh_token("refresh")
 
 
@@ -625,23 +629,60 @@ async def test_verify_id_token_refetches_rotated_keys(
     aioclient_mock: AiohttpClientMocker,
 ) -> None:
     """Test an unknown key id makes the key set be fetched again."""
-    stale = {"keys": [jwk(kid="retired-key")]}
     aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json=stale)
+    aioclient_mock.get(JWKS_URL, json={"keys": [jwk(kid="retired-key")]})
     client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcIdTokenError, match="No key"):
-        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
+    now = int(time.time())
+    await client.async_verify_id_token(
+        jwt.encode(
+            {
+                "iss": ISSUER,
+                "aud": CLIENT_ID,
+                "sub": SUBJECT,
+                "iat": now,
+                "exp": now + 60,
+            },
+            signing_key(),
+            algorithm="RS256",
+            headers={"kid": "retired-key"},
+        )
+    )
 
     aioclient_mock.clear_requests()
     aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
     aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
 
-    # The cooldown keeps a bogus key id from hammering the identity provider.
-    with patch("homeassistant.auth.providers.oidc.client.JWKS_REFETCH_COOLDOWN", 0):
-        claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
+    # Rotation right after a regular fetch still gets the new key.
+    claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
 
     assert claims["sub"] == SUBJECT
+
+
+async def test_unknown_key_ids_refetch_once_per_window(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test bogus key ids can't make Home Assistant hammer the identity provider."""
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+    await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
+    bogus = jwt.encode(
+        {"iss": ISSUER}, signing_key(), algorithm="RS256", headers={"kid": "bogus"}
+    )
+
+    for _ in range(3):
+        with pytest.raises(OidcIdTokenError, match="No key"):
+            await client.async_verify_id_token(bogus)
+    fetches = [call for call in aioclient_mock.mock_calls if call[1] == URL(JWKS_URL)]
+    assert len(fetches) == 2
+
+    freezer.tick(JWKS_REFETCH_COOLDOWN)
+    with pytest.raises(OidcIdTokenError, match="No key"):
+        await client.async_verify_id_token(bogus)
+    fetches = [call for call in aioclient_mock.mock_calls if call[1] == URL(JWKS_URL)]
+    assert len(fetches) == 3
 
 
 async def test_verify_id_token_rejects_malformed_jwks(
@@ -788,6 +829,18 @@ async def test_token_request_reports_a_rejected_grant(
     assert type(err.value) is error
 
 
+async def test_token_request_refuses_an_oversized_response(
+    client: OidcClient, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a token response far larger than any real one is refused."""
+    aioclient_mock.post(TOKEN_URL, text=" " * (MAX_RESPONSE_BYTES + 1))
+
+    with pytest.raises(OidcTokenError, match="more than"):
+        await client.async_exchange_code(
+            code="code", redirect_uri=REDIRECT_URI, code_verifier="verifier"
+        )
+
+
 async def test_token_request_reports_invalid_json(
     client: OidcClient, aioclient_mock: AiohttpClientMocker
 ) -> None:
@@ -798,11 +851,19 @@ async def test_token_request_reports_invalid_json(
         await client.async_refresh_token("some-token")
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({"status": 503, "json": {}}, id="server-error"),
+        pytest.param({"status": 429, "json": {}}, id="rate-limited"),
+        pytest.param({"exc": ClientError()}, id="unreachable"),
+    ],
+)
 async def test_token_request_reports_transient_error(
-    client: OidcClient, aioclient_mock: AiohttpClientMocker
+    client: OidcClient, aioclient_mock: AiohttpClientMocker, response: dict[str, Any]
 ) -> None:
-    """Test a server error is reported as retryable."""
-    aioclient_mock.post(TOKEN_URL, status=503, json={})
+    """Test a failure the identity provider may recover from is retryable."""
+    aioclient_mock.post(TOKEN_URL, **response)
 
     with pytest.raises(OidcTransientError):
         await client.async_refresh_token("some-token")

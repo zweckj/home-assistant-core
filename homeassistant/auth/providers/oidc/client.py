@@ -9,6 +9,7 @@ import asyncio
 import base64
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from http import HTTPStatus
 import logging
 import time
 from typing import Any, override
@@ -19,18 +20,11 @@ import probatio
 from yarl import URL
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import (
-    HomeAssistantError,
-    OAuth2TokenRequestConnectionError,
-    OAuth2TokenRequestError,
-    OAuth2TokenRequestReauthError,
-    OAuth2TokenRequestTransientError,
-)
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.oauth2 import (
     ClientAuthMethod,
     async_oauth2_request,
-    async_token_request,
     build_authorize_url,
     client_auth,
     compute_code_challenge,
@@ -49,7 +43,6 @@ from .const import (
     JWKS_REFETCH_COOLDOWN,
     MAX_RESPONSE_BYTES,
     PKCE_CHALLENGE_METHOD,
-    PROVIDER_TYPE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -319,39 +312,47 @@ async def _async_token_request(
     headers: Mapping[str, str],
 ) -> TokenResponse:
     """Post to a token endpoint and parse the token response."""
+    session = async_get_clientsession(hass)
     try:
         async with asyncio.timeout(HTTP_TIMEOUT):
             # A 307 or 308 would replay the client secret to the new target.
-            body = await async_token_request(
-                hass,
+            response = await session.post(
                 token_url,
-                data,
-                domain=PROVIDER_TYPE,
-                headers=headers,
+                data=data,
+                headers={"Accept": "application/json", **headers},
                 allow_redirects=False,
-                return_error_body=True,
             )
-    except OAuth2TokenRequestReauthError as err:
-        raise OidcInvalidGrantError("The identity provider rejected the grant") from err
-    except (
-        TimeoutError,
-        OAuth2TokenRequestConnectionError,
-        OAuth2TokenRequestTransientError,
-    ) as err:
+            status = response.status
+            raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
+    except (TimeoutError, ClientError) as err:
         raise OidcTransientError("Could not reach the token endpoint") from err
-    except OAuth2TokenRequestError as err:
+
+    if status == HTTPStatus.TOO_MANY_REQUESTS or status >= 500:
+        raise OidcTransientError(f"Token endpoint returned status {status}")
+    if 300 <= status < 400:
+        raise OidcTokenError("The token endpoint URL redirects elsewhere")
+    if len(raw) > MAX_RESPONSE_BYTES:
         raise OidcTokenError(
-            f"Token endpoint returned an unusable response ({err.status})"
-        ) from err
-    except ValueError as err:
-        raise OidcTokenError("Token endpoint returned invalid JSON") from err
+            f"Token endpoint returned more than {MAX_RESPONSE_BYTES} bytes"
+        )
+    try:
+        body = json_loads(raw)
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
 
     # Only a revoked or expired grant ends sessions; another error, such as
     # invalid_client, is a configuration problem the provider may recover from.
-    if body.get("error") == "invalid_grant":
-        raise OidcInvalidGrantError("The identity provider rejected the grant")
+    if error == "invalid_grant" or (status >= 400 and not isinstance(error, str)):
+        raise OidcInvalidGrantError(
+            f"The identity provider rejected the grant ({status})"
+        )
+    if status >= 400:
+        raise OidcTokenError(f"The identity provider refused the request: {error}")
+    if body is None:
+        raise OidcTokenError("Token endpoint returned invalid JSON")
 
-    # Also refuses a 200, or another error, that carries no tokens.
+    # Also refuses a 200 that carries an error instead of tokens.
     try:
         body = _TOKEN_RESPONSE_SCHEMA(body)
     except probatio.Invalid as err:
@@ -492,6 +493,7 @@ class OidcClient(IdentityClient):
 
         self._jwks: list[tuple[JWKDict, jwt.PyJWK]] | None = None
         self._jwks_fetched_at = 0.0
+        self._jwks_forced_at = 0.0
         self._jwks_lock = asyncio.Lock()
 
     async def async_metadata(self) -> ProviderMetadata:
@@ -685,10 +687,12 @@ class OidcClient(IdentityClient):
         """Return the public key for a key id, refetching the JWKS if needed."""
         entry = await self._async_lookup_key(kid)
 
-        # An unknown key id usually means rotation; the refetch is rate limited.
+        # An unknown key id usually means rotation, which may come right after a
+        # regular fetch, so only refetches for unknown key ids are rate limited.
         if entry is None and (
-            time.time() - self._jwks_fetched_at >= JWKS_REFETCH_COOLDOWN
+            time.time() - self._jwks_forced_at >= JWKS_REFETCH_COOLDOWN
         ):
+            self._jwks_forced_at = time.time()
             entry = await self._async_lookup_key(kid, force_refresh=True)
 
         if entry is None:
