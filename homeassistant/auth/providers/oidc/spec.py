@@ -1,13 +1,11 @@
 """Public identity provider specification for the OIDC auth engine."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 import hashlib
 import json
-from types import MappingProxyType
 from typing import Any, ClassVar, NoReturn, Self, cast, override
 from urllib.parse import urlsplit
 
@@ -29,23 +27,6 @@ class AccountPolicy(StrEnum):
 
     LINK = "link"
     PROVISION = "provision"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Equals:
-    """Require a claim to equal one value."""
-
-    value: str
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class NotEquals:
-    """Require a claim to not equal one value."""
-
-    value: str
-
-
-type ClaimRule = Equals | NotEquals
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -89,7 +70,6 @@ class OpenIDConnect(ProtocolSpec):
     client_class: ClassVar[type[OidcClient]] = OidcClient
 
     issuer: str
-    required_claims: Mapping[str, ClaimRule] = field(default_factory=dict)
     scopes: tuple[str, ...] = DEFAULT_SCOPES
     account_name_claim: str | None = None
     username_claim: str = DEFAULT_USERNAME_CLAIM
@@ -193,29 +173,6 @@ def _validate_url(value: object, reason: str, *, allow_insecure_transport: bool)
     return url
 
 
-def _validate_claim_rule(value: object) -> ClaimRule:
-    """Validate a claim rule."""
-    if type(value) is Equals or type(value) is NotEquals:
-        _validate_str(value.value, "invalid_claim_rule")
-        return value
-    _raise("invalid_claim_rule")
-
-
-def _validate_required_claims(value: object) -> Mapping[str, ClaimRule]:
-    """Validate required claim rules."""
-    if not isinstance(value, Mapping):
-        _raise("invalid_required_claims")
-    claims = cast(Mapping[object, object], value)
-    return MappingProxyType(
-        {
-            _validate_str(
-                key, "invalid_required_claims", non_empty=True
-            ): _validate_claim_rule(rule)
-            for key, rule in claims.items()
-        }
-    )
-
-
 def _validate_bool(value: object, reason: str) -> bool:
     """Validate an exact bool."""
     if type(value) is not bool:
@@ -240,7 +197,6 @@ def _validate_oidc[T: OpenIDConnect](
         allow_insecure_transport=allow_insecure_transport,
     )
     scopes = _validate_tuple(protocol.scopes, "invalid_scopes", required="openid")
-    required_claims = _validate_required_claims(protocol.required_claims)
     account_name_claim = _validate_optional_str(
         protocol.account_name_claim, "invalid_account_name_claim"
     )
@@ -254,7 +210,6 @@ def _validate_oidc[T: OpenIDConnect](
     return replace(
         protocol,
         issuer=issuer,
-        required_claims=required_claims,
         scopes=scopes,
         account_name_claim=account_name_claim,
         username_claim=username_claim,
@@ -303,14 +258,10 @@ def validate_identity_provider(spec: object) -> IdentityProvider:
 
 
 def _jsonable(value: Any) -> Any:
-    """Convert dataclass and mapping values to canonical JSON values."""
+    """Convert dataclass values to canonical JSON values."""
     if is_dataclass(value):
         return {
             field.name: _jsonable(getattr(value, field.name)) for field in fields(value)
-        }
-    if isinstance(value, Mapping):
-        return {
-            str(key): _jsonable(map_value) for key, map_value in sorted(value.items())
         }
     if isinstance(value, frozenset | tuple):
         return (
