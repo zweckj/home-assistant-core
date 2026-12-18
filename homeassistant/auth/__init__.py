@@ -1,7 +1,7 @@
 """Provide an authentication layer for Home Assistant."""
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from functools import partial
@@ -24,6 +24,8 @@ from homeassistant.data_entry_flow import (
     FlowResultType,
     UnknownHandler,
 )
+from homeassistant.exceptions import StepUpRequired
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.util import dt as dt_util
 
@@ -31,13 +33,23 @@ from . import auth_store, jwt_wrapper, models
 from .const import ACCESS_TOKEN_EXPIRATION, GROUP_ID_ADMIN, REFRESH_TOKEN_EXPIRATION
 from .mfa_modules import MultiFactorAuthModule, auth_mfa_module_from_config
 from .models import AuthFlowContext, AuthFlowResult
-from .providers import AuthProvider, LoginFlow, auth_provider_from_config
+from .providers import (
+    AuthProvider,
+    InvalidStepUpError,
+    LoginFlow,
+    StepUpAttemptsExceededError,
+    auth_provider_from_config,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 EVENT_USER_ADDED = "user_added"
 EVENT_USER_UPDATED = "user_updated"
 EVENT_USER_REMOVED = "user_removed"
+
+STEP_UP_VALIDITY = timedelta(minutes=15)
+STEP_UP_MAX_ATTEMPTS = 5
+STEP_UP_ATTEMPT_WINDOW = timedelta(minutes=5)
 
 type _MfaModuleDict = dict[str, MultiFactorAuthModule]
 type _ProviderKey = tuple[str, str | None]
@@ -54,6 +66,10 @@ class InvalidProvider(Exception):
 
 class DuplicateCredentialsError(Exception):
     """Raised when new credentials match credentials stored in the meantime."""
+
+
+class LastLoginMethodError(Exception):
+    """Raised when removing credentials would leave the owner unable to log in."""
 
 
 async def auth_manager_from_config(
@@ -191,7 +207,17 @@ class AuthManager:
         self._mfa_modules = mfa_modules
         self.login_flow = AuthManagerFlowManager(hass, self)
         self._revoke_callbacks: dict[str, set[CALLBACK_TYPE]] = {}
+        # Refresh token id to when its step up window closes.
+        self._step_ups: dict[str, datetime] = {}
+        # User id to the monotonic times of their recent step up attempts.
+        self._step_up_attempts: dict[str, deque[float]] = {}
+        # User id to when the step ups of their sessions were ended, and the
+        # session that ended them.
+        self._step_ups_ended: dict[str, tuple[datetime, str | None]] = {}
         self._create_user_lock = asyncio.Lock()
+        # Removals wait for each other, so two can't each count the other's
+        # credentials as the login that is left.
+        self._remove_credentials_lock = asyncio.Lock()
         self._expire_callback: CALLBACK_TYPE | None = None
         self._remove_expired_job = HassJob(
             self._async_remove_expired_refresh_tokens, job_type=HassJobType.Callback
@@ -306,6 +332,170 @@ class AuthManager:
         self.hass.bus.async_fire(EVENT_USER_ADDED, {"user_id": user.id})
 
         return user
+
+    @callback
+    def async_get_step_up_providers(self, user: models.User) -> list[AuthProvider]:
+        """Return the providers the user can prove their identity with again."""
+        # A user can have several credentials of one provider.
+        return list(
+            dict.fromkeys(
+                provider
+                for credential in user.credentials
+                if (provider := self._async_get_auth_provider(credential)) is not None
+                and provider.support_step_up
+            )
+        )
+
+    @callback
+    def async_get_session_step_up_providers(
+        self, refresh_token_id: str | None
+    ) -> list[AuthProvider]:
+        """Return the providers the session can prove its user with again."""
+        if (
+            refresh_token := self.async_get_interactive_refresh_token(refresh_token_id)
+        ) is None:
+            return []
+        return self.async_get_step_up_providers(refresh_token.user)
+
+    @callback
+    def async_get_interactive_refresh_token(
+        self, refresh_token_id: str | None
+    ) -> models.RefreshToken | None:
+        """Return the refresh token of a session a person signed in to."""
+        if refresh_token_id is None or (
+            (refresh_token := self.async_get_refresh_token(refresh_token_id)) is None
+        ):
+            return None
+        # A long-lived access token never signed in, so it cannot prove anything.
+        if refresh_token.token_type != models.TOKEN_TYPE_NORMAL:
+            return None
+        return refresh_token
+
+    async def async_step_up(
+        self,
+        refresh_token_id: str | None,
+        provider: AuthProvider,
+        data: Mapping[str, Any],
+        context: AuthFlowContext | None,
+    ) -> None:
+        """Verify a step up proof and remember it for the session."""
+        if (
+            refresh_token := self.async_get_interactive_refresh_token(refresh_token_id)
+        ) is None:
+            raise InvalidStepUpError("Step up needs an interactive session.")
+
+        await self.async_verify_user(refresh_token.user, provider, data, context)
+        self._step_ups[refresh_token.id] = dt_util.utcnow() + STEP_UP_VALIDITY
+
+    async def async_verify_user(
+        self,
+        user: models.User,
+        provider: AuthProvider,
+        data: Mapping[str, Any],
+        context: AuthFlowContext | None,
+    ) -> None:
+        """Verify a signed in user again, within a per-user attempt budget."""
+        # Shared by all sessions and callers, and counted before verifying, so a
+        # stolen session can't guess the password quickly, not even in parallel.
+        attempts = self._step_up_attempts.setdefault(user.id, deque())
+        now = time.monotonic()
+        while attempts and attempts[0] <= now - STEP_UP_ATTEMPT_WINDOW.total_seconds():
+            attempts.popleft()
+        if len(attempts) >= STEP_UP_MAX_ATTEMPTS:
+            raise StepUpAttemptsExceededError("Too many attempts, try again later.")
+        attempts.append(now)
+
+        await provider.async_verify_step_up(user, data, context)
+        self._step_up_attempts.pop(user.id, None)
+
+    @callback
+    def async_get_step_up_expiry(self, refresh_token_id: str | None) -> datetime | None:
+        """Return until when the session may make sensitive changes, if it may."""
+        if (
+            refresh_token := self.async_get_interactive_refresh_token(refresh_token_id)
+        ) is None:
+            return None
+
+        now = dt_util.utcnow()
+        if (expires := self._step_ups.get(refresh_token.id)) is not None:
+            if now < expires:
+                return expires
+            del self._step_ups[refresh_token.id]
+
+        # Signing in moments ago proved the user as well as a step up does,
+        # unless a provider could verify them while the sign in didn't, like a
+        # trusted network sign in of a user with a password.
+        expires = refresh_token.created_at + STEP_UP_VALIDITY
+        if now >= expires:
+            return None
+        if (ended := self._step_ups_ended.get(refresh_token.user.id)) is not None and (
+            refresh_token.created_at <= ended[0] and refresh_token.id != ended[1]
+        ):
+            return None
+        if (providers := self.async_get_step_up_providers(refresh_token.user)) and (
+            refresh_token.credential is None
+            or self._async_get_auth_provider(refresh_token.credential) not in providers
+        ):
+            return None
+        return expires
+
+    @callback
+    def async_end_step_ups(
+        self, user: models.User, keep_refresh_token_id: str | None
+    ) -> None:
+        """End the step up windows of the user's sessions, except the one given.
+
+        Once the password changed, proving the old one or having signed in with
+        it must not count any more.
+        """
+        for refresh_token_id in user.refresh_tokens:
+            if refresh_token_id != keep_refresh_token_id:
+                self._step_ups.pop(refresh_token_id, None)
+        self._step_ups_ended[user.id] = (dt_util.utcnow(), keep_refresh_token_id)
+
+    @callback
+    def async_has_step_up(self, refresh_token_id: str | None) -> bool:
+        """Return if the session may make sensitive changes right now."""
+        return self.async_get_step_up_expiry(refresh_token_id) is not None
+
+    @callback
+    def async_require_step_up(self, refresh_token_id: str | None) -> None:
+        """Raise if the session may not make sensitive changes right now."""
+        if not self.async_has_step_up(refresh_token_id):
+            raise StepUpRequired
+
+    @callback
+    def async_require_step_up_or_deprecate(
+        self, refresh_token_id: str | None, action: str
+    ) -> None:
+        """Raise like async_require_step_up, but only deprecate it for tokens.
+
+        For sensitive changes that long-lived access tokens and add-ons could
+        make before step-up existed, named by action.
+        """
+        if self.async_has_step_up(refresh_token_id):
+            return
+        if (
+            refresh_token_id is None
+            or (refresh_token := self.async_get_refresh_token(refresh_token_id)) is None
+            or refresh_token.token_type == models.TOKEN_TYPE_NORMAL
+        ):
+            raise StepUpRequired
+        # Long-lived access tokens and add-ons through the Supervisor can't step
+        # up. Deprecated in 2026.11.
+        ir.async_create_issue(
+            self.hass,
+            "auth",
+            f"deprecated_token_step_up_{refresh_token.id}",
+            breaks_in_ha_version="2027.5.0",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="deprecated_token_step_up",
+            translation_placeholders={
+                "name": refresh_token.client_name or refresh_token.user.name or "",
+                "action": action,
+            },
+        )
 
     async def async_get_or_create_user(
         self, credentials: models.Credentials
@@ -426,11 +616,22 @@ class AuthManager:
 
     async def async_remove_credentials(self, credentials: models.Credentials) -> None:
         """Remove credentials and end the sessions that signed in with them."""
-        if (provider := self._async_get_auth_provider(credentials)) is not None:
-            await provider.async_will_remove_credentials(credentials)
+        async with self._remove_credentials_lock:
+            user = await self.async_get_user_by_credentials(credentials)
+            # Enforced here to cover every way of removing credentials.
+            if (
+                user is not None
+                and user.is_owner
+                and not self.async_has_other_login_method(user, credentials)
+            ):
+                raise LastLoginMethodError(
+                    "Unable to remove the last login of the owner"
+                )
 
-        user = await self.async_get_user_by_credentials(credentials)
-        await self._store.async_remove_credentials(credentials)
+            if (provider := self._async_get_auth_provider(credentials)) is not None:
+                await provider.async_will_remove_credentials(credentials)
+
+            await self._store.async_remove_credentials(credentials)
 
         if user is None:
             return
@@ -440,6 +641,19 @@ class AuthManager:
                 and refresh_token.credential.id == credentials.id
             ):
                 self.async_remove_refresh_token(refresh_token)
+
+    @callback
+    def async_has_other_login_method(
+        self, user: models.User, *credentials: models.Credentials
+    ) -> bool:
+        """Return if the user can still log in without the given credentials."""
+        removed = {credential.id for credential in credentials}
+        return any(
+            credential.id not in removed
+            and (provider := self._async_get_auth_provider(credential)) is not None
+            and provider.async_is_fallback_login(credential)
+            for credential in user.credentials
+        )
 
     async def async_enable_user_mfa(
         self, user: models.User, mfa_module_id: str, data: Any
@@ -559,6 +773,7 @@ class AuthManager:
     def async_remove_refresh_token(self, refresh_token: models.RefreshToken) -> None:
         """Delete a refresh token."""
         self._store.async_remove_refresh_token(refresh_token)
+        self._step_ups.pop(refresh_token.id, None)
 
         callbacks = self._revoke_callbacks.pop(refresh_token.id, ())
         for revoke_callback in callbacks:

@@ -69,6 +69,44 @@ def require_admin(func: const.WebSocketCommandHandler) -> const.WebSocketCommand
     return with_admin
 
 
+def require_step_up(
+    func: const.WebSocketCommandHandler,
+) -> const.WebSocketCommandHandler:
+    """Websocket decorator to require the session to have recently proved its user."""
+
+    @wraps(func)
+    def with_step_up(
+        hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+    ) -> None:
+        """Check the step up window and call function."""
+        hass.auth.async_require_step_up(connection.refresh_token_id)
+        func(hass, connection, msg)
+
+    return with_step_up
+
+
+def require_step_up_or_deprecate(
+    func: const.WebSocketCommandHandler,
+) -> const.WebSocketCommandHandler:
+    """Websocket decorator like require_step_up, only deprecating it for tokens.
+
+    For commands that long-lived access tokens and add-ons could use before
+    step-up existed.
+    """
+
+    @wraps(func)
+    def with_step_up(
+        hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+    ) -> None:
+        """Check the step up window and call function."""
+        hass.auth.async_require_step_up_or_deprecate(
+            connection.refresh_token_id, msg["type"]
+        )
+        func(hass, connection, msg)
+
+    return with_step_up
+
+
 def ws_require_user(
     only_owner: bool = False,
     only_system_user: bool = False,

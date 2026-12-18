@@ -5,7 +5,12 @@ from typing import Any
 
 import probatio
 
-from homeassistant.auth.providers import InvalidStepUpError, homeassistant as auth_ha
+from homeassistant.auth import LastLoginMethodError
+from homeassistant.auth.providers import (
+    InvalidStepUpError,
+    StepUpAttemptsExceededError,
+    homeassistant as auth_ha,
+)
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import Unauthorized
@@ -37,6 +42,8 @@ def async_setup(hass: HomeAssistant) -> bool:
     }
 )
 @websocket_api.require_admin
+# Setting a password would let the session step up with it.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_create(
     hass: HomeAssistant,
@@ -91,6 +98,9 @@ async def websocket_create(
     }
 )
 @websocket_api.require_admin
+# Removing a password could leave a session that didn't use it nothing to step
+# up with, which counts its sign in instead.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_delete(
     hass: HomeAssistant,
@@ -107,7 +117,8 @@ async def websocket_delete(
     # Removing the credential will also remove the auth.
     if not credentials.is_new:
         user = await hass.auth.async_get_user_by_credentials(credentials)
-        if user is not None and user.is_owner:
+        # Only the owner may remove a login of the owner.
+        if user is not None and user.is_owner and not connection.user.is_owner:
             connection.send_error(
                 msg["id"],
                 "cannot_delete_owner_credentials",
@@ -117,7 +128,15 @@ async def websocket_delete(
 
         # Deleting the password of this session ends it, so that waits for the result.
         with connection.async_defer_auth_close():
-            await hass.auth.async_remove_credentials(credentials)
+            try:
+                await hass.auth.async_remove_credentials(credentials)
+            except LastLoginMethodError:
+                connection.send_error(
+                    msg["id"],
+                    "cannot_delete_owner_credentials",
+                    "Unable to delete the credentials of the owner",
+                )
+                return
             connection.send_result(msg["id"])
         return
 
@@ -153,9 +172,12 @@ async def websocket_change_password(
         return
 
     try:
-        await provider.async_verify_step_up(
-            user, {"password": msg["current_password"]}, None
+        await hass.auth.async_verify_user(
+            user, provider, {"password": msg["current_password"]}, None
         )
+    except StepUpAttemptsExceededError as err:
+        connection.send_error(msg["id"], "too_many_attempts", str(err))
+        return
     except InvalidStepUpError:
         connection.send_error(
             msg["id"], "invalid_current_password", "Invalid current password"
@@ -163,6 +185,7 @@ async def websocket_change_password(
         return
 
     await provider.async_change_password(username, msg["new_password"])
+    hass.auth.async_end_step_ups(user, connection.refresh_token_id)
 
     connection.send_result(msg["id"])
 
@@ -177,6 +200,8 @@ async def websocket_change_password(
     }
 )
 @websocket_api.require_admin
+# Setting a password would let the session step up with it.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_admin_change_password(
     hass: HomeAssistant,
@@ -200,6 +225,7 @@ async def websocket_admin_change_password(
         return
 
     await provider.async_change_password(username, msg["password"])
+    hass.auth.async_end_step_ups(user, connection.refresh_token_id)
     connection.send_result(msg["id"])
 
 
@@ -213,6 +239,8 @@ async def websocket_admin_change_password(
     }
 )
 @websocket_api.require_admin
+# The username is half of what signs in with the password.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_admin_change_username(
     hass: HomeAssistant,
