@@ -86,8 +86,9 @@ from yarl import URL
 
 from homeassistant import data_entry_flow
 from homeassistant.auth import AuthManagerFlowManager
-from homeassistant.auth.const import LOGIN_CALLBACK_PATH, LOGIN_STATE_EXPIRATION
+from homeassistant.auth.const import LOGIN_STATE_EXPIRATION
 from homeassistant.auth.models import AuthFlowContext, AuthFlowResult, User
+from homeassistant.auth.providers.oidc.const import PROVIDER_TYPE as OIDC_PROVIDER_TYPE
 from homeassistant.components import onboarding
 from homeassistant.components.http import (
     KEY_AUTHENTICATED,
@@ -113,6 +114,11 @@ from homeassistant.helpers.network import (
 from homeassistant.util.network import is_local
 
 from . import indieauth
+from .identity_providers import (
+    LOGIN_CALLBACK_PATH,
+    LoginCallbackError,
+    async_get_login_callback,
+)
 
 if TYPE_CHECKING:
     from . import StoreResultType
@@ -497,6 +503,14 @@ class LoginFlowIndexView(LoginFlowBaseView):
         if code_challenge and code_challenge_method:
             flow_context["code_challenge"] = code_challenge
             flow_context["code_challenge_method"] = code_challenge_method
+        if handler[0] == OIDC_PROVIDER_TYPE:
+            try:
+                login_callback = async_get_login_callback(request.app[KEY_HASS])
+            except LoginCallbackError as err:
+                flow_context["login_callback_error"] = err.reason
+            else:
+                flow_context["login_callback_url"] = login_callback.url
+                flow_context["login_callback_private"] = login_callback.private
 
         try:
             result = await self._flow_mgr.async_init(

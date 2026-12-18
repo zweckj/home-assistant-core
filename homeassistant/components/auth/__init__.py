@@ -189,6 +189,8 @@ from homeassistant.util.hass_dict import HassKey
 
 from . import indieauth, login_flow, mfa_setup_flow
 from .identity_provider_flow import (
+    CLIENT_ID_SELECTOR,
+    CLIENT_SECRET_SELECTOR,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
@@ -227,6 +229,8 @@ _LOGGER = getLogger(__name__)
 DOMAIN = "auth"
 
 __all__ = [
+    "CLIENT_ID_SELECTOR",
+    "CLIENT_SECRET_SELECTOR",
     "DOMAIN",
     "IdentityProvider",
     "IdentityProviderConfigFlow",

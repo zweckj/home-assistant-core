@@ -77,6 +77,8 @@ ISSUER = "https://idp.example.com"
 CLIENT_ID = "home-assistant"
 KEY_ID = "test-key"
 REDIRECT_BASE = "https://ha.example.com"
+LOGIN_CALLBACK_URL = f"{REDIRECT_BASE}/auth/login_callback"
+REDIRECT_URI = f"{REDIRECT_BASE}/auth/login_callback"
 SUBJECT = "user-1234"
 IDP_ID = "test-idp"
 IDP_DOMAIN = "openid_connect"
@@ -908,14 +910,15 @@ async def test_login_flow(
 ) -> None:
     """Test a full login creates a user and records the session."""
     mock_idp.get(USERINFO_URL, json={"sub": SUBJECT})
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     assert result["type"] is FlowResultType.EXTERNAL_STEP
     query = URL(result["url"]).query
@@ -975,14 +978,15 @@ async def test_login_flow_aborts_when_configuration_changes(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test a code from the old issuer is never sent to a replacement issuer."""
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     other_issuer = "https://other-idp.example.com"
     await provider.root.async_register_identity_provider(
@@ -1025,14 +1029,15 @@ async def test_login_flow_does_not_commit_after_configuration_changes(
     signing_key: rsa.RSAPrivateKey,
 ) -> None:
     """Test a configuration change wins over an in-flight token exchange."""
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     nonce = URL(result["url"]).query["nonce"]
     result = await manager.login_flow.async_configure(
@@ -1080,14 +1085,15 @@ async def test_login_flow_aborts_on_provider_error(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test an error from the identity provider does not sign anybody in."""
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     result = await manager.login_flow.async_configure(
         result["flow_id"], {"error": "access_denied"}
@@ -1105,14 +1111,15 @@ async def test_login_flow_revokes_refresh_token_after_abort(
     mock_idp: AiohttpClientMocker,
 ) -> None:
     """Test an unadopted refresh token is revoked when login aborts."""
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
     client = provider.child.async_client()
     with (
         patch.object(
@@ -1151,14 +1158,15 @@ async def test_login_flow_revokes_replaced_refresh_token(
         claims={"sub": SUBJECT},
         tokens=oidc_auth.TokenResponse(access_token="at", refresh_token="replaced-rt"),
     )
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
     nonce = URL(result["url"]).query["nonce"]
     client = provider.child.async_client()
     with (
@@ -1199,14 +1207,15 @@ async def test_login_flow_without_auto_create(
     )
     mock_idp.get(USERINFO_URL, json={"sub": SUBJECT})
 
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     nonce = URL(result["url"]).query["nonce"]
     mock_idp.post(
@@ -1243,15 +1252,16 @@ async def test_login_flow_issues_credentials_for_linking(
     )
     mock_idp.get(USERINFO_URL, json={"sub": SUBJECT})
 
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-                "link_user": True,
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+            "link_user": True,
+        },
+    )
 
     nonce = URL(result["url"]).query["nonce"]
     mock_idp.post(
@@ -1295,14 +1305,15 @@ async def _complete_login(
         USERINFO_URL, json=userinfo if userinfo is not None else {"sub": SUBJECT}
     )
 
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
 
     mock_idp.post(
         TOKEN_URL,
@@ -3005,35 +3016,34 @@ async def test_security_relevant_settings_clear_sessions(
     assert provider.root.data.sessions == {}
 
 
-async def _start_login(
-    manager: auth.AuthManager, url: str, *, internal: bool
-) -> AuthFlowResult:
-    """Start a login flow with Home Assistant reachable at a given URL."""
-    with (
-        patch("homeassistant.auth.providers.oidc.get_url", return_value=url),
-        patch(
-            "homeassistant.auth.providers.oidc.is_internal_request",
-            return_value=internal,
+@pytest.mark.parametrize(
+    ("context", "reason"),
+    [
+        ({}, "no_url_available"),
+        ({"login_callback_error": "unregistered_url"}, "unregistered_url"),
+        (
+            {"login_callback_url": "http://ha.example.com/auth/login_callback"},
+            "insecure_transport",
         ),
-    ):
-        return await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
-
-
-@pytest.mark.usefixtures("provider", "mock_idp")
-async def test_login_refuses_plain_http_reachable_from_outside(
-    manager: auth.AuthManager,
+    ],
+    ids=["no-url", "unregistered-url", "insecure-transport"],
+)
+@pytest.mark.usefixtures("provider")
+async def test_login_needs_a_callback_url(
+    manager: auth.AuthManager, context: dict[str, Any], reason: str
 ) -> None:
-    """Test a login is not started over a connection strangers can read."""
-    result = await _start_login(manager, "http://ha.example.com", internal=False)
+    """Test a login aborts without a redirect URI that keeps the tokens private."""
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            **context,
+        },
+    )
 
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "insecure_transport"
+    assert result["reason"] == reason
 
 
 @pytest.mark.usefixtures("mock_idp")
@@ -3051,7 +3061,15 @@ async def test_login_over_plain_http_when_insecure_transport_is_allowed(
         ),
     )
 
-    result = await _start_login(manager, "http://ha.example.com", internal=False)
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": "http://ha.example.com/auth/login_callback",
+            "login_callback_private": False,
+        },
+    )
 
     assert result["type"] is FlowResultType.EXTERNAL_STEP
 
@@ -3091,27 +3109,6 @@ async def test_changing_transport_security_ends_sessions(
     new_client = provider.child.async_client()
     assert new_client is not old_client
     assert new_client.allow_insecure_transport is True
-
-
-@pytest.mark.parametrize(
-    ("url", "internal"),
-    [
-        ("https://ha.example.com", False),
-        ("http://homeassistant.local:8123", True),
-        ("http://192.168.1.10:8123", True),
-    ],
-    ids=["external-https", "internal-hostname", "internal-address"],
-)
-@pytest.mark.usefixtures("provider", "mock_idp")
-async def test_login_starts_over_a_usable_transport(
-    manager: auth.AuthManager,
-    url: str,
-    internal: bool,
-) -> None:
-    """Test HTTPS and the internal URL both remain usable."""
-    result = await _start_login(manager, url, internal=internal)
-
-    assert result["type"] is FlowResultType.EXTERNAL_STEP
 
 
 @pytest.mark.parametrize(
@@ -3280,7 +3277,7 @@ async def test_manager_initializes_oidc_and_prunes_orphan_session(
     assert isinstance(restored, oidc_auth.OidcAuthProvider)
 
     assert restored.data is not None
-    assert IDP_ID in restored.identity_provider_ids
+    assert restored.async_get_child_provider(IDP_ID) is not None
     assert restored.data.sessions == {}
 
 
@@ -3314,15 +3311,16 @@ async def _finish_profile_flow(
     token_response: dict[str, Any] | None = None,
 ) -> AuthFlowResult:
     """Complete a plain OAuth2 flow."""
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        result = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, PROFILE_IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            }
-            | (context or {}),
-        )
+    result = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, PROFILE_IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        }
+        | (context or {}),
+    )
     assert result["type"] is FlowResultType.EXTERNAL_STEP
     assert "nonce" not in URL(result["url"]).query
     aioclient_mock.post(
@@ -3551,14 +3549,15 @@ async def test_remove_identity_provider_suspends_revokes_and_reports_locked_user
             tokens=oidc_auth.TokenResponse(access_token="at", refresh_token=token),
         )
 
-    with patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE):
-        flow = await manager.login_flow.async_init(
-            (PROVIDER_TYPE, IDP_ID),
-            context={
-                "ip_address": ip_address("127.0.0.1"),
-                "redirect_uri": "https://ha.example.com/",
-            },
-        )
+    flow = await manager.login_flow.async_init(
+        (PROVIDER_TYPE, IDP_ID),
+        context={
+            "ip_address": ip_address("127.0.0.1"),
+            "redirect_uri": "https://ha.example.com/",
+            "login_callback_url": LOGIN_CALLBACK_URL,
+            "login_callback_private": True,
+        },
+    )
     removed = await provider.root.async_remove_identity_provider(IDP_ID)
     await hass.async_block_till_done()
     flow = await manager.login_flow.async_configure(flow["flow_id"], {"code": "code"})
@@ -3868,7 +3867,7 @@ async def test_remove_identity_provider_keeps_the_last_login_of_the_owner(
 
     assert removed == [owner]
     assert credentials in owner.credentials
-    assert IDP_ID not in provider.root.identity_provider_ids
+    assert provider.root.async_get_child_provider(IDP_ID) is None
 
 
 def test_config_schema_rejects_root_provider_id() -> None:
@@ -3903,7 +3902,7 @@ async def test_async_get_data_initializes_unloaded_root(hass: HomeAssistant) -> 
     data = await root.async_get_data()
 
     assert root.data is data
-    assert root.identity_provider_ids == frozenset()
+    assert not list(root.child_providers)
 
 
 async def test_child_basic_properties_and_dormant_errors(
@@ -4018,12 +4017,8 @@ async def test_child_flow_start_abort_branches(provider: OidcProvider) -> None:
         spec=make_spec(),
     )
     flow = oidc_auth.OidcLoginFlow(provider.child)
-    with patch.object(
-        provider.child,
-        "async_redirect_uri",
-        side_effect=oidc_auth.NoURLAvailableError,
-    ):
-        result = await flow.async_step_init()
+    flow.context = {}
+    result = await flow.async_step_init()
     assert result["reason"] == "no_url_available"
 
 
@@ -4033,11 +4028,12 @@ async def test_child_flow_provider_unavailable(
     """Test unavailable provider aborts the authorize step."""
     client = provider.child.async_client()
     flow = oidc_auth.OidcLoginFlow(provider.child)
-    with (
-        patch("homeassistant.auth.providers.oidc.get_url", return_value=REDIRECT_BASE),
-        patch.object(
-            client, "async_metadata", AsyncMock(side_effect=OidcError("down"))
-        ),
+    flow.context = {
+        "login_callback_url": LOGIN_CALLBACK_URL,
+        "login_callback_private": True,
+    }
+    with patch.object(
+        client, "async_metadata", AsyncMock(side_effect=OidcError("down"))
     ):
         result = await flow.async_step_init()
 
@@ -4075,7 +4071,7 @@ async def test_root_remaining_lifecycle_branches(
     fresh = oidc_auth.OidcAuthProvider(
         hass, store, oidc_auth.CONFIG_SCHEMA({"type": PROVIDER_TYPE})
     )
-    assert fresh.identity_provider_ids == frozenset()
+    assert not list(fresh.child_providers)
     await fresh._async_revalidate_sessions(dt_util.utcnow())
 
     await provider.root.async_initialize()
