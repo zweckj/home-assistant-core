@@ -1,5 +1,6 @@
 """Tests for auth identity provider platform bridge."""
 
+from contextlib import ExitStack
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -17,13 +18,17 @@ from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 from pytest_homeassistant.typing import ClientSessionGenerator
 
 from homeassistant import auth, config_entries
-from homeassistant.auth.const import LOGIN_CALLBACK_PATH
 from homeassistant.auth.providers.oidc import OidcAuthProvider, async_get_provider
 from homeassistant.components.auth import (
     IdentityProvider,
     OpenIDConnect,
     async_get_redirect_uris,
     async_identity_providers_enabled,
+)
+from homeassistant.components.auth.identity_providers import (
+    LOGIN_CALLBACK_PATH,
+    LoginCallbackError,
+    async_get_login_callback_url,
 )
 from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
@@ -465,6 +470,74 @@ async def test_redirect_uris_no_url(hass: HomeAssistant) -> None:
         side_effect=NoURLAvailableError,
     ):
         assert async_get_redirect_uris(hass) == []
+
+
+def _patch_urls(current: str | None, *, internal: bool) -> ExitStack:
+    """Serve a request through current, with the registered URLs configured."""
+
+    def get_url(hass: HomeAssistant, **kwargs: Any) -> str:
+        if kwargs.get("require_current_request"):
+            if current is None:
+                raise NoURLAvailableError
+            return current
+        if kwargs.get("allow_internal"):
+            return "http://homeassistant.local:8123"
+        return "https://external.example.com"
+
+    stack = ExitStack()
+    stack.enter_context(
+        patch(
+            "homeassistant.components.auth.identity_providers.get_url",
+            side_effect=get_url,
+        )
+    )
+    stack.enter_context(
+        patch(
+            "homeassistant.components.auth.identity_providers.is_internal_request",
+            return_value=internal,
+        )
+    )
+    return stack
+
+
+@pytest.mark.parametrize(
+    ("current", "internal"),
+    [
+        pytest.param("https://external.example.com", False, id="external"),
+        pytest.param("http://homeassistant.local:8123", True, id="internal-http"),
+    ],
+)
+async def test_login_callback_url(
+    hass: HomeAssistant, current: str, internal: bool
+) -> None:
+    """Test a sign-in returns through the URL it started through."""
+    with _patch_urls(current, internal=internal):
+        assert async_get_login_callback_url(hass) == f"{current}{LOGIN_CALLBACK_PATH}"
+
+
+@pytest.mark.parametrize(
+    ("current", "internal", "reason"),
+    [
+        pytest.param(None, False, "no_url_available", id="no-url"),
+        pytest.param(
+            "http://external.example.com", False, "insecure_transport", id="insecure"
+        ),
+        pytest.param(
+            "https://homeassistant:8123", True, "unregistered_url", id="unregistered"
+        ),
+    ],
+)
+async def test_login_callback_url_refused(
+    hass: HomeAssistant, current: str | None, internal: bool, reason: str
+) -> None:
+    """Test a sign-in only returns through a registered and private URL."""
+    with (
+        _patch_urls(current, internal=internal),
+        pytest.raises(LoginCallbackError) as err,
+    ):
+        async_get_login_callback_url(hass)
+
+    assert err.value.reason == reason
 
 
 async def test_identity_providers_enabled(

@@ -44,12 +44,10 @@ from .const import (
     JWKS_CACHE_TTL,
     JWKS_REFETCH_COOLDOWN,
     PKCE_CHALLENGE_METHOD,
+    PROVIDER_TYPE,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Names the token request errors; OIDC runs under the auth component.
-AUTH_DOMAIN = "auth"
 
 
 def _compute_at_hash(access_token: str, algorithm: str) -> str | None:
@@ -96,10 +94,6 @@ class OidcTransientError(OidcError):
 
 class OidcIdTokenError(OidcError):
     """Raised when an ID token fails validation."""
-
-
-class OidcInsecureTransportError(OidcError):
-    """Raised when a login would run over a connection that is not private."""
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -258,7 +252,7 @@ async def _async_token_request(
                 hass,
                 token_url,
                 data,
-                domain=AUTH_DOMAIN,
+                domain=PROVIDER_TYPE,
                 headers={"Accept": "application/json", **headers},
                 allow_redirects=False,
             )

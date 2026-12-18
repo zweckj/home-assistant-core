@@ -335,7 +335,10 @@ async def test_reconfigure(
 
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
-    assert result["description_placeholders"] == {CONF_CLIENT_ID: "client-id"}
+    assert result["description_placeholders"] == {
+        CONF_CLIENT_ID: "client-id",
+        "redirect_uris": REDIRECT_URIS,
+    }
     schema = result["data_schema"].schema
     assert get_schema_suggested_value(schema, CONF_CLIENT_ID) == "client-id"
     assert get_schema_suggested_value(schema, CONF_CLIENT_SECRET) is None

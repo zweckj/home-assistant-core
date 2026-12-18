@@ -12,15 +12,9 @@ import probatio
 
 from homeassistant.const import CONF_ID
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.network import (
-    NoURLAvailableError,
-    get_url,
-    is_internal_request,
-)
 from homeassistant.helpers.oauth2 import generate_code_verifier
 
 from ... import InvalidAuthError, LastLoginMethodError
-from ...const import LOGIN_CALLBACK_PATH
 from ...models import (
     AuthFlowContext,
     AuthFlowResult,
@@ -33,7 +27,6 @@ from .. import AUTH_PROVIDER_SCHEMA, AUTH_PROVIDERS, AuthProvider, LoginFlow
 from .client import (
     OidcClient,
     OidcError,
-    OidcInsecureTransportError,
     OidcTransientError,
     ProviderMetadata,
     async_discover,
@@ -374,16 +367,6 @@ class OidcIdentityProvider(AuthProvider):
         )
 
     @callback
-    def async_redirect_uri(self) -> str:
-        """Return the redirect URI, refusing plain HTTP reachable from outside."""
-        url = get_url(self.hass, require_current_request=True)
-        if not url.startswith("https://") and not is_internal_request(self.hass):
-            raise OidcInsecureTransportError(
-                f"Signing in through {url} would expose the tokens, use HTTPS"
-            )
-        return f"{url}{LOGIN_CALLBACK_PATH}"
-
-    @callback
     def async_client(self) -> OidcClient:
         """Return the protocol client of the active identity provider."""
         if self._client is None:
@@ -490,13 +473,12 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         if not provider.active:
             return self.async_abort(reason="not_configured")
 
-        try:
-            self._redirect_uri = provider.async_redirect_uri()
-        except NoURLAvailableError:
-            return self.async_abort(reason="no_url_available")
-        except OidcInsecureTransportError as err:
-            _LOGGER.error("Refusing to start an OIDC login: %s", err)
-            return self.async_abort(reason="insecure_transport")
+        # The auth component checks the URL the sign-in started through.
+        if (redirect_uri := self.context.get("login_callback_url")) is None:
+            return self.async_abort(
+                reason=self.context.get("login_callback_error", "no_url_available")
+            )
+        self._redirect_uri = redirect_uri
 
         # Captured together, before any await, so the finish step can tell
         # whether the identity provider was reconfigured in between.

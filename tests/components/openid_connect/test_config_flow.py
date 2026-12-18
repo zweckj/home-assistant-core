@@ -342,7 +342,11 @@ async def test_reconfigure_success(
 
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
-    assert result["description_placeholders"] == {CONF_ISSUER: ISSUER}
+    assert result["description_placeholders"] == {
+        CONF_ISSUER: ISSUER,
+        "redirect_uris": "- `https://example.com/auth/login_callback`\n"
+        "- `http://10.10.10.10:8123/auth/login_callback`",
+    }
     assert not _field_default_is_set(result["data_schema"], CONF_CLIENT_SECRET)
 
     result = await hass.config_entries.flow.async_configure(

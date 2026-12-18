@@ -222,6 +222,9 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
             ),
             errors=errors,
             description_placeholders={
-                key: str(entry.data[key]) for key in self.RECONFIGURE_PLACEHOLDERS
+                **{key: str(entry.data[key]) for key in self.RECONFIGURE_PLACEHOLDERS},
+                "redirect_uris": _format_redirect_uris(
+                    async_get_redirect_uris(self.hass)
+                ),
             },
         )

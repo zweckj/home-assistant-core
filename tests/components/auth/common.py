@@ -29,7 +29,7 @@ from pytest_homeassistant.test_util.aiohttp import (
 )
 from yarl import URL
 
-from homeassistant.auth.const import LOGIN_CALLBACK_PATH
+from homeassistant.components.auth.identity_providers import LOGIN_CALLBACK_PATH
 
 _KEY_ID = "test-key"
 _SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -154,7 +154,7 @@ async def _start_flow(
         payload["type"] = "link_user"
         headers = {"authorization": "Bearer " + access_token}
     with patch(
-        "homeassistant.auth.providers.oidc.get_url",
+        "homeassistant.components.auth.identity_providers.get_url",
         return_value="https://ha.example.com",
     ):
         resp = await client.post("/auth/login_flow", json=payload, headers=headers)
