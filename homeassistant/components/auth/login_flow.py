@@ -73,7 +73,7 @@ from http import HTTPStatus
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
 
-from aiohttp import web
+from aiohttp import hdrs, web
 import probatio
 
 from homeassistant import data_entry_flow
@@ -416,6 +416,7 @@ class LoginFlowIndexView(LoginFlowBaseView):
         flow_context = AuthFlowContext(
             ip_address=ip_address(request.remote),  # type: ignore[arg-type]
             redirect_uri=redirect_uri,
+            origin=request.headers.get(hdrs.ORIGIN),
         )
         if code_challenge and code_challenge_method:
             flow_context["code_challenge"] = code_challenge

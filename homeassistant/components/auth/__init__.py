@@ -218,9 +218,10 @@ def create_auth_code(
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Component to allow users to login."""
-    store_result, retrieve_result = _create_auth_code_store()
+    store_result, retrieve_result, discard_results = _create_auth_code_store()
 
     hass.data[DATA_STORE] = store_result
+    hass.auth.async_add_credentials_revoked_listener(discard_results)
 
     hass.http.register_view(TokenView(retrieve_result))
     hass.http.register_view(RevokeTokenView())
@@ -560,7 +561,9 @@ async def _async_credentials_removed(
 
 
 @callback
-def _create_auth_code_store() -> tuple[StoreResultType, RetrieveResultType]:
+def _create_auth_code_store() -> tuple[
+    StoreResultType, RetrieveResultType, Callable[[Credentials], None]
+]:
     """Create an in memory store."""
     temp_results: dict[tuple[str, str], AuthCodeEntry] = {}
 
@@ -608,7 +611,17 @@ def _create_auth_code_store() -> tuple[StoreResultType, RetrieveResultType]:
 
         return None
 
-    return store_result, retrieve_result
+    @callback
+    def discard_results(credentials: Credentials) -> None:
+        """Drop every unredeemed code issued for the credentials.
+
+        A code is as good as a session, so it must not outlive a revocation.
+        """
+        for key, entry in list(temp_results.items()):
+            if entry.credentials.id == credentials.id:
+                del temp_results[key]
+
+    return store_result, retrieve_result, discard_results
 
 
 @websocket_api.websocket_command({probatio.Required("type"): "auth/current_user"})
@@ -743,7 +756,9 @@ async def websocket_start_step_up(
 
     connection.send_result(
         msg["id"],
-        await provider.async_start_step_up(connection.user, AuthFlowContext()),
+        await provider.async_start_step_up(
+            connection.user, AuthFlowContext(origin=connection.origin)
+        ),
     )
 
 
@@ -765,7 +780,10 @@ async def websocket_step_up(
 
     try:
         await hass.auth.async_step_up(
-            connection.refresh_token_id, provider, msg["data"], AuthFlowContext()
+            connection.refresh_token_id,
+            provider,
+            msg["data"],
+            AuthFlowContext(origin=connection.origin),
         )
     except StepUpAttemptsExceededError as err:
         connection.send_error(msg["id"], "too_many_attempts", str(err))

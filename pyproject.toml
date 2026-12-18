@@ -90,6 +90,8 @@ dependencies = [
   "uv==0.13.13",
   "probatio==0.13.0",
   "yarl==1.25.1",
+  # The passkey auth provider is enabled by default
+  "webauthn==3.0.0",
   "webrtc-models==0.3.0",
   "zeroconf==0.154.1",
 ]
