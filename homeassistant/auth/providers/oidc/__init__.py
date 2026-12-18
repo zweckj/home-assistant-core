@@ -58,11 +58,8 @@ from .const import (
 )
 from .spec import (
     AccountPolicy,
-    ClaimRule,
-    Equals,
     IdentityProvider,
     IdentityProviderError,
-    NotEquals,
     OpenIDConnect,
     ProtocolSpec,
     trust_key,
@@ -76,11 +73,8 @@ CONF_ACCOUNT_NAME = "account_name"
 
 __all__ = [
     "AccountPolicy",
-    "ClaimRule",
-    "Equals",
     "IdentityProvider",
     "IdentityProviderError",
-    "NotEquals",
     "OidcAuthProvider",
     "OidcIdentityProvider",
     "OpenIDConnect",
@@ -146,21 +140,6 @@ def _needs_userinfo(spec: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
     """Return if a claim needed to create an account is missing."""
     return any(
         claim not in claims for claim in (spec.username_claim, spec.display_name_claim)
-    )
-
-
-def _claim_matches(rule: ClaimRule, value: Any) -> bool:
-    """Return if a claim value satisfies a required claim rule."""
-    if isinstance(rule, Equals):
-        return bool(value == rule.value)
-    return bool(value != rule.value)
-
-
-def _required_claims_match(protocol: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
-    """Return if all required claims are satisfied."""
-    return all(
-        claim in claims and _claim_matches(rule, claims[claim])
-        for claim, rule in protocol.required_claims.items()
     )
 
 
@@ -969,9 +948,7 @@ class OidcIdentityProvider(AuthProvider):
             if not self._async_session_is_current(data, session):
                 return False
             if claims is not None:
-                if claims["sub"] != session.subject or not _required_claims_match(
-                    protocol, claims
-                ):
+                if claims["sub"] != session.subject:
                     _LOGGER.warning(
                         "Refreshed ID token no longer matches the OIDC session"
                     )
@@ -1153,8 +1130,6 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             if not (subject := claims.get("sub")):
                 _LOGGER.error("ID token has no subject claim")
                 return self.async_abort(reason="missing_subject")
-            if not _required_claims_match(protocol, claims):
-                return self.async_abort(reason="claim_rejected")
 
             async with provider.async_config_guard(generation) as config_is_current:
                 if not config_is_current:

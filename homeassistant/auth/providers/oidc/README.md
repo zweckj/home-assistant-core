@@ -27,7 +27,7 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 - `get_identity_provider(data, options)` is synchronous and receives the config entry data and options only, never `hass`, which makes I/O an obvious violation. The bridge calls it when an entry loads or changes, never while signing in, linking, validating tokens or revalidating sessions.
 - `validate_identity_provider` checks exact types, so a `str` subclass or an `int` passed as a `bool` is refused, and returns a copy with read-only mappings. It enforces:
   - HTTPS URLs with a host and without credentials or a fragment, for the issuer and every configured endpoint;
-  - `openid` among the OpenID Connect scopes, and claim rules that are `Equals` or `NotEquals`;
+  - `openid` among the OpenID Connect scopes;
   - `PROVISION` only with `OpenIDConnect`, whose verified ID token is needed to create users, and a revalidation interval between five minutes and thirty days, while `LINK` refuses an interval. Values out of bounds are rejected, not clamped.
 - Registration builds the protocol client before anything is stored, so a spec the client refuses fails with `invalid_spec` instead of at the first sign-in.
 - `async_validate_identity_provider` runs the same checks and, for OpenID Connect, fetches the discovery document, so a config flow rejects a spec before creating the entry. Every failure carries a stable `IdentityProviderError.reason`.
@@ -63,7 +63,6 @@ The spec declares what an identity may be used for; the engine enforces it.
 - The subject claim is not configurable: another signed claim may be reassignable, turning reassignment into account takeover.
 - Nothing else is an identifier. Matching by `preferred_username` was removed; 5.7 states it is neither unique nor stable, which made it a takeover vector.
 - A plain OAuth2 credential is keyed by the client's issuer and the subject `async_fetch_identity` returns. The lookup is only reached with the access token from the same exchange, but this is weaker than a signed ID token, which is why these identities can only be linked.
-- `required_claims` are checked on the verified ID token at every sign-in and on every refreshed ID token; a refreshed token that fails them ends the session.
 - `account_name` is shown to the user next to the linked identity and refreshed at every sign-in. It is never used for matching.
 - OIDC Core 5.3.2 requires discarding a userinfo response unless its `sub` matches the ID token exactly, since a substituted access token would otherwise import another user's claims. A mismatch or a missing `sub` aborts the login.
 - Fetching userinfo only when it is needed does not weaken that: 5.3.2 governs how a response is used, not whether one is requested. The comparison is a plain `!=` on decoded strings, the code point equality Core 14 mandates. Unicode normalization must not be applied.

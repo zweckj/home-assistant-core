@@ -1,8 +1,7 @@
 """Test OIDC identity provider specifications."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import timedelta
-from types import MappingProxyType
 
 import pytest
 
@@ -12,10 +11,8 @@ from homeassistant.auth.providers.oidc.const import (
 )
 from homeassistant.auth.providers.oidc.spec import (
     AccountPolicy,
-    Equals,
     IdentityProvider,
     IdentityProviderError,
-    NotEquals,
     OpenIDConnect,
     ProtocolSpec,
     trust_key,
@@ -52,17 +49,9 @@ def reason_for(spec: object) -> str:
 
 def test_validate_identity_provider_returns_immutable_copy() -> None:
     """Test a valid specification is accepted and normalized."""
-    spec = oidc_spec(
-        protocol=OpenIDConnect(
-            issuer=ISSUER,
-            required_claims={"hd": Equals(value="example.com")},
-        )
-    )
+    spec = oidc_spec(protocol=OpenIDConnect(issuer=ISSUER))
 
-    validated = validate_identity_provider(spec)
-
-    assert validated == spec
-    assert isinstance(validated.protocol.required_claims, MappingProxyType)
+    assert validate_identity_provider(spec) == spec
 
 
 @pytest.mark.parametrize(
@@ -116,22 +105,11 @@ def test_validate_identity_provider_url_rules(
         assert reason_for(spec) == reason
 
 
-@pytest.mark.parametrize(
-    ("protocol", "reason"),
-    [
-        (OpenIDConnect(issuer=ISSUER, scopes=("profile",)), "invalid_scopes"),
-        (
-            OpenIDConnect(issuer=ISSUER, required_claims={"hd": object()}),
-            "invalid_claim_rule",
-        ),
-    ],
-    ids=["missing-openid", "bad-rule"],
-)
-def test_validate_identity_provider_claim_rules(
-    protocol: OpenIDConnect, reason: str
-) -> None:
-    """Test OIDC scopes and claim rules."""
-    assert reason_for(oidc_spec(protocol=protocol)) == reason
+def test_validate_identity_provider_requires_the_openid_scope() -> None:
+    """Test an OpenID Connect provider is asked for the openid scope."""
+    protocol = OpenIDConnect(issuer=ISSUER, scopes=("profile",))
+
+    assert reason_for(oidc_spec(protocol=protocol)) == "invalid_scopes"
 
 
 @pytest.mark.parametrize(
@@ -198,7 +176,7 @@ def test_trust_key_of_a_link_spec_is_stable() -> None:
     )
 
     assert trust_key(spec) == (
-        "d864e44e55953e75a0032c6c855c1e728ccb23392e58d914695a6b0389fb28aa"
+        "ab26b08103819703ccace6b364e65da63721c58adde60c72379a795cdfb4cd09"
     )
 
 
@@ -235,32 +213,17 @@ def test_trust_key_ignores_display_only_claims() -> None:
         oidc_spec(client_secret="secret"),
         oidc_spec(protocol=OpenIDConnect(issuer="https://other.example.com")),
         oidc_spec(
-            protocol=OpenIDConnect(
-                issuer=ISSUER,
-                required_claims={"hd": NotEquals(value="blocked.example")},
-            )
-        ),
-        oidc_spec(
             accounts=AccountPolicy.PROVISION, revalidate_interval=timedelta(hours=1)
         ),
         oidc_spec(allow_insecure_transport=True),
     ],
-    ids=["client-id", "secret", "issuer", "claims", "policy", "transport"],
+    ids=["client-id", "secret", "issuer", "policy", "transport"],
 )
 def test_trust_key_changes_security_relevant_fields(changed: IdentityProvider) -> None:
     """Test security-relevant settings change trust."""
     base = validate_identity_provider(oidc_spec())
 
     assert trust_key(base) != trust_key(validate_identity_provider(changed))
-
-
-def test_validate_identity_provider_rejects_non_mapping_required_claims() -> None:
-    """Test required claims must be a mapping."""
-    spec = oidc_spec(
-        protocol=OpenIDConnect(issuer=ISSUER, required_claims=("hd", "example.com"))
-    )
-
-    assert reason_for(spec) == "invalid_required_claims"
 
 
 @pytest.mark.parametrize(
@@ -291,18 +254,6 @@ def test_validate_identity_provider_additional_invalid_fields(
 ) -> None:
     """Test additional validation branches."""
     assert reason_for(spec) == reason
-
-
-def test_default_oidc_spec_can_be_serialized_with_asdict() -> None:
-    """Test default OIDC mapping fields work with dataclasses.asdict."""
-    data = asdict(
-        IdentityProvider(
-            client_id="client-id",
-            protocol=OpenIDConnect(issuer=ISSUER),
-        )
-    )
-
-    assert data["protocol"]["required_claims"] == {}
 
 
 def test_provision_requires_openid_connect() -> None:

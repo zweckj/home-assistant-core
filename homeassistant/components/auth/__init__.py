@@ -156,11 +156,8 @@ from homeassistant.auth.providers import (
 )
 from homeassistant.auth.providers.oidc import (
     AccountPolicy,
-    ClaimRule,
-    Equals,
     IdentityProvider,
     IdentityProviderError,
-    NotEquals,
     OpenIDConnect,
     ProtocolSpec,
     ProviderMetadata,
@@ -204,15 +201,12 @@ from .identity_providers import (
 
 __all__ = [
     "AccountPolicy",
-    "ClaimRule",
-    "Equals",
     "IdentityClient",
     "IdentityProvider",
     "IdentityProviderConfigFlow",
     "IdentityProviderError",
     "IdentityProviderFlowError",
     "IdentityProviderSetup",
-    "NotEquals",
     "OAuth2IdentityClient",
     "OidcClient",
     "OidcError",

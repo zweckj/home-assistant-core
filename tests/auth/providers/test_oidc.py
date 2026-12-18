@@ -2315,6 +2315,12 @@ async def test_unclaimed_login_session_is_dropped(
     )
     assert credentials.id in provider.root.data.sessions
 
+    # Its code can still be redeemed for a while.
+    freezer.tick(timedelta(minutes=1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert credentials.id in provider.root.data.sessions
+
     freezer.tick(UNCLAIMED_SESSION_TIMEOUT)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
@@ -3451,68 +3457,6 @@ async def test_client_hooks_key_credentials(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["result"].data["issuer"] == f"{ISSUER}/abc"
     assert child.async_can_login_with_credentials(result["result"])
-
-
-async def test_required_claims_at_sign_in_and_revalidation(
-    manager: auth.AuthManager,
-    provider: OidcProvider,
-    mock_idp: AiohttpClientMocker,
-    signing_key: rsa.RSAPrivateKey,
-    jwks: dict[str, Any],
-) -> None:
-    """Test required claim rules reject sign-in and refreshed ID tokens."""
-    await provider.root.async_register_identity_provider(
-        IDP_ID,
-        domain=IDP_DOMAIN,
-        title="Example ID",
-        spec=oidc_auth.IdentityProvider(
-            client_id=CLIENT_ID,
-            protocol=oidc_auth.OpenIDConnect(
-                issuer=ISSUER,
-                required_claims={
-                    "hd": oidc_auth.Equals(value="example.com"),
-                    "blocked": oidc_auth.NotEquals(value="true"),
-                },
-                admin_group="home_assistant_admin",
-            ),
-            accounts=AccountPolicy.PROVISION,
-            revalidate_interval=timedelta(minutes=5),
-        ),
-    )
-    child = provider.root.async_get_child_provider(IDP_ID)
-    assert isinstance(child, oidc_auth.OidcIdentityProvider)
-    provider.child = child
-    result = await _complete_login(
-        manager, mock_idp, signing_key, jwks, hd="evil.example"
-    )
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "claim_rejected"
-
-    result = await _complete_login(
-        manager,
-        mock_idp,
-        signing_key,
-        jwks,
-        hd="example.com",
-        blocked="false",
-    )
-    credentials = result["result"]
-    provider.root.data.sessions[credentials.id].refresh_after = time.time() - 1
-    with (
-        patch.object(
-            child.async_client(),
-            "async_refresh_token",
-            return_value=oidc_auth.TokenResponse(access_token="at", id_token="id"),
-        ),
-        patch.object(
-            child.async_client(),
-            "async_verify_id_token",
-            return_value={"sub": SUBJECT, "hd": "evil.example"},
-        ),
-    ):
-        await provider.root._async_revalidate_sessions(dt_util.utcnow())
-
-    assert credentials.id not in provider.root.data.sessions
 
 
 async def test_dormant_children_after_restart_validate_existing_tokens(
