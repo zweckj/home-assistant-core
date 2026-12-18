@@ -15,6 +15,7 @@ from pytest_homeassistant.common import (
     mock_platform,
 )
 
+from homeassistant import data_entry_flow
 from homeassistant.components.auth import (
     IdentityProvider,
     IdentityProviderConfigFlow,
@@ -34,6 +35,7 @@ CONF_SCOPES = "scopes"
 USER_INPUT = {CONF_CLIENT_ID: "client-id", CONF_CLIENT_SECRET: "client-secret"}
 PUBLIC_INPUT = {CONF_CLIENT_ID: "client-id", CONF_CLIENT_SECRET: ""}
 UPDATED_INPUT = {CONF_CLIENT_ID: "new-client-id", CONF_CLIENT_SECRET: "new-secret"}
+OPTIONS_INPUT = {CONF_SCOPES: "openid profile"}
 REDIRECT_URIS = "- `https://example.com/auth/login_callback`"
 
 DATA_SCHEMA = probatio.Schema(
@@ -41,6 +43,9 @@ DATA_SCHEMA = probatio.Schema(
         probatio.Required(CONF_CLIENT_ID): str,
         probatio.Optional(CONF_CLIENT_SECRET): str,
     }
+)
+OPTIONS_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_SCOPES, default="openid"): str}
 )
 
 
@@ -66,6 +71,12 @@ class _Flow(IdentityProviderConfigFlow):
     RECONFIGURE_PLACEHOLDERS = (CONF_CLIENT_ID,)
     TRANSLATED_ERRORS = frozenset({"invalid_scopes"})
     identity_provider = staticmethod(_identity_provider)
+
+
+class _OptionsFlow(_Flow):
+    """Flow with options."""
+
+    OPTIONS_SCHEMA = OPTIONS_SCHEMA
 
 
 class _ResolvingFlow(_Flow):
@@ -392,3 +403,82 @@ async def test_reconfigure_error_recovers(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+
+
+async def test_options_flow_requires_schema(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test a flow without an options schema has no options flow."""
+    assert not _Flow.async_supports_options_flow(mock_config_entry)
+    assert _OptionsFlow.async_supports_options_flow(mock_config_entry)
+
+    with pytest.raises(data_entry_flow.UnknownHandler):
+        await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+
+@pytest.mark.parametrize("flow_class", [_OptionsFlow])
+async def test_options_flow(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+) -> None:
+    """Test the options flow validates the spec built from the new options."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    assert (
+        get_schema_suggested_value(result["data_schema"].schema, CONF_SCOPES)
+        == "openid"
+    )
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert mock_config_entry.options == OPTIONS_INPUT
+    mock_validate.assert_awaited_once_with(
+        hass, _identity_provider(mock_config_entry.data, OPTIONS_INPUT)
+    )
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "error"),
+    [
+        pytest.param(
+            IdentityProviderError("invalid_scopes"), "invalid_scopes", id="translated"
+        ),
+        pytest.param(
+            IdentityProviderError("invalid_claim_rule"), "invalid_config", id="other"
+        ),
+        pytest.param(RuntimeError("boom"), "unknown", id="unknown"),
+    ],
+)
+@pytest.mark.parametrize("flow_class", [_OptionsFlow])
+async def test_options_flow_errors_recover(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_validate: AsyncMock,
+    side_effect: Exception,
+    error: str,
+) -> None:
+    """Test options validation failures keep the input and recover."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    mock_validate.side_effect = [side_effect, None]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": error}
+    assert (
+        get_schema_suggested_value(result["data_schema"].schema, CONF_SCOPES)
+        == "openid profile"
+    )
+    assert mock_config_entry.options == {CONF_SCOPES: "openid"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY

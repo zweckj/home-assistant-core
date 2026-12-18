@@ -11,6 +11,7 @@ from homeassistant.auth.providers.oidc import (
     async_get_provider,
 )
 from homeassistant.auth.providers.oidc.const import PROVIDER_TYPE
+from homeassistant.auth.providers.oidc.spec import AccountPolicy
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
@@ -92,6 +93,7 @@ def websocket_list(
                 "id": cast(str, child.id),
                 "name": _child_name(hass, child),
                 "domain": cast(str, child.domain),
+                "accounts": child.record.accounts.value,
             }
             for child in active_children
         ),
@@ -116,6 +118,7 @@ def websocket_list(
                 "domain": cast(str, child.domain),
                 "account_name": credential.data.get("account_name"),
                 "available": child.active,
+                "can_unlink": child.record.accounts is AccountPolicy.LINK,
                 "has_other_login": hass.auth.async_has_other_login_method(
                     user, credential
                 ),
@@ -161,6 +164,14 @@ async def websocket_unlink(
             msg["id"], "not_linked", "The identity provider is not registered"
         )
         return
+    if child.record.accounts is AccountPolicy.PROVISION:
+        connection.send_error(
+            msg["id"],
+            "provisioning_provider",
+            "Provisioning identity provider credentials cannot be unlinked",
+        )
+        return
+
     if not hass.auth.async_has_other_login_method(user, credential):
         connection.send_error(
             msg["id"],

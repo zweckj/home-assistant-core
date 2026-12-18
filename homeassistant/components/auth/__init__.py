@@ -155,12 +155,25 @@ from homeassistant.auth.providers import (
     StepUpAttemptsExceededError,
 )
 from homeassistant.auth.providers.oidc import (
+    AccountPolicy,
+    ClaimRule,
+    Equals,
     IdentityProvider,
     IdentityProviderError,
+    NotEquals,
     OpenIDConnect,
+    ProtocolSpec,
     ProviderMetadata,
     async_discover_identity_provider,
     async_validate_identity_provider,
+)
+from homeassistant.auth.providers.oidc.client import (
+    IdentityClient,
+    OAuth2IdentityClient,
+    OidcClient,
+    OidcError,
+    OidcIdTokenError,
+    async_bearer_get,
 )
 from homeassistant.components import websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
@@ -188,6 +201,32 @@ from .identity_providers import (
     async_identity_providers_enabled,
     async_setup_identity_providers,
 )
+
+__all__ = [
+    "AccountPolicy",
+    "ClaimRule",
+    "Equals",
+    "IdentityClient",
+    "IdentityProvider",
+    "IdentityProviderConfigFlow",
+    "IdentityProviderError",
+    "IdentityProviderFlowError",
+    "IdentityProviderSetup",
+    "NotEquals",
+    "OAuth2IdentityClient",
+    "OidcClient",
+    "OidcError",
+    "OidcIdTokenError",
+    "OpenIDConnect",
+    "ProtocolSpec",
+    "ProviderMetadata",
+    "async_bearer_get",
+    "async_discover_identity_provider",
+    "async_get_redirect_uris",
+    "async_identity_providers_enabled",
+    "async_setup_identity_providers",
+    "async_validate_identity_provider",
+]
 
 _LOGGER = getLogger(__name__)
 

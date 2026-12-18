@@ -4,13 +4,14 @@ Cryptography and claim validation come from PyJWT; all I/O goes through aiohttp,
 since PyJWT's own key client fetches with blocking urllib.
 """
 
+from abc import ABC, abstractmethod
 import asyncio
 import base64
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import logging
 import time
-from typing import Any
+from typing import Any, override
 
 from aiohttp import ClientError
 import jwt
@@ -28,6 +29,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.oauth2 import (
     ClientAuthMethod,
+    async_oauth2_request,
     async_token_request,
     build_authorize_url,
     client_auth,
@@ -90,6 +92,10 @@ class OidcTokenError(OidcError):
     """Raised when the token endpoint rejects a request."""
 
 
+class OidcInvalidGrantError(OidcTokenError):
+    """Raised when the identity provider revoked a grant for good."""
+
+
 class OidcTransientError(OidcError):
     """Raised when the identity provider is temporarily unreachable."""
 
@@ -110,6 +116,7 @@ class ProviderMetadata:
     authorization_endpoint: str
     token_endpoint: str
     jwks_uri: str
+    userinfo_endpoint: str | None = None
     revocation_endpoint: str | None = None
     id_token_signing_alg_values_supported: tuple[str, ...] = ()
     token_endpoint_auth_methods_supported: tuple[str, ...] = ()
@@ -125,49 +132,65 @@ class TokenResponse:
     refresh_token: str | None = None
 
 
-def _https_url(value: str) -> str:
-    """Validate an unambiguous HTTPS endpoint URL."""
-    try:
-        url = URL(value)
-    except ValueError as err:
-        raise probatio.Invalid("must be an https URL") from err
-    if url.scheme != "https" or not url.host or url.user is not None or url.fragment:
-        raise probatio.Invalid("must be an https URL without credentials or a fragment")
-    return value
+def _https_url(allow_http: bool) -> Callable[[str], str]:
+    """Return a validator for an unambiguous HTTPS endpoint URL."""
+    schemes = {"https", "http"} if allow_http else {"https"}
+
+    def validate(value: str) -> str:
+        try:
+            url = URL(value)
+        except ValueError as err:
+            raise probatio.Invalid("must be an https URL") from err
+        if (
+            url.scheme not in schemes
+            or not url.host
+            or url.user is not None
+            or url.fragment
+        ):
+            raise probatio.Invalid(
+                "must be an https URL without credentials or a fragment"
+            )
+        return value
+
+    return validate
 
 
-def _require_https(url: str, field: str) -> str:
+def _require_https(url: str, field: str, *, allow_http: bool = False) -> str:
     """Return an unambiguous HTTPS endpoint URL from the configuration."""
     try:
-        return _https_url(url)
+        return _https_url(allow_http)(url)
     except probatio.Invalid as err:
         raise OidcDiscoveryError(f"{field} {err.msg}") from err
 
 
 _STRINGS = probatio.All([str], probatio.Coerce(tuple))
-_ENDPOINT = probatio.All(str, _https_url)
 
 
-_DISCOVERY_SCHEMA = probatio.Schema(
-    {
-        probatio.Required("issuer"): str,
-        probatio.Required("authorization_endpoint"): _ENDPOINT,
-        probatio.Required("token_endpoint"): _ENDPOINT,
-        probatio.Required("jwks_uri"): _ENDPOINT,
-        # It carries refresh tokens, so it is held to the same rule.
-        probatio.Optional("revocation_endpoint"): probatio.Any(_ENDPOINT, None),
-        probatio.Optional("id_token_signing_alg_values_supported"): _STRINGS,
-        probatio.Optional("token_endpoint_auth_methods_supported"): _STRINGS,
-        probatio.Optional("scopes_supported"): _STRINGS,
-        probatio.Optional("code_challenge_methods_supported"): _STRINGS,
-    },
-    extra=probatio.REMOVE_EXTRA,
-)
+def _discovery_schema(allow_http: bool) -> probatio.Schema:
+    """Return the schema for the parts of a discovery document that we use."""
+    endpoint = probatio.All(str, _https_url(allow_http))
+    return probatio.Schema(
+        {
+            probatio.Required("issuer"): str,
+            probatio.Required("authorization_endpoint"): endpoint,
+            probatio.Required("token_endpoint"): endpoint,
+            probatio.Required("jwks_uri"): endpoint,
+            # Both carry tokens, so they are held to the same rule.
+            probatio.Optional("userinfo_endpoint"): probatio.Any(endpoint, None),
+            probatio.Optional("revocation_endpoint"): probatio.Any(endpoint, None),
+            probatio.Optional("id_token_signing_alg_values_supported"): _STRINGS,
+            probatio.Optional("token_endpoint_auth_methods_supported"): _STRINGS,
+            probatio.Optional("scopes_supported"): _STRINGS,
+            probatio.Optional("code_challenge_methods_supported"): _STRINGS,
+        },
+        extra=probatio.REMOVE_EXTRA,
+    )
+
 
 _TOKEN_RESPONSE_SCHEMA = probatio.Schema(
     {
         probatio.Required("access_token"): str,
-        # Only bearer tokens are defined for OpenID Connect.
+        # Sent to userinfo as a bearer, so any other token type is refused.
         probatio.Required("token_type"): probatio.All(str, probatio.Lower, "bearer"),
         probatio.Optional("id_token"): probatio.Any(str, None),
         probatio.Optional("refresh_token"): probatio.Any(str, None),
@@ -185,13 +208,20 @@ _JWK_SCHEMA = probatio.Schema(
     extra=probatio.ALLOW_EXTRA,
 )
 
+_USERINFO_SCHEMA = probatio.Schema(
+    {probatio.Required("sub"): str}, extra=probatio.ALLOW_EXTRA
+)
+
 
 def _parse_provider_metadata(
-    document: Any, *, expected_issuer: str | None
+    document: Any,
+    *,
+    expected_issuer: str | None,
+    allow_http: bool,
 ) -> ProviderMetadata:
     """Validate and convert a discovery document."""
     try:
-        parsed = _DISCOVERY_SCHEMA(document)
+        parsed = _discovery_schema(allow_http)(document)
     except probatio.Invalid as err:
         raise OidcDiscoveryError(f"Discovery document is invalid: {err}") from err
 
@@ -236,11 +266,20 @@ async def _async_fetch_json(hass: HomeAssistant, url: str, what: str) -> Any:
         raise OidcDiscoveryError(f"The {what} is not valid JSON") from err
 
 
-async def async_discover(hass: HomeAssistant, discovery_url: str) -> ProviderMetadata:
+async def async_discover(
+    hass: HomeAssistant,
+    discovery_url: str,
+    *,
+    allow_insecure_transport: bool = False,
+) -> ProviderMetadata:
     """Fetch and validate provider metadata without enforcing an issuer."""
-    discovery_url = _require_https(discovery_url, "discovery_url")
+    discovery_url = _require_https(
+        discovery_url, "discovery_url", allow_http=allow_insecure_transport
+    )
     document = await _async_fetch_json(hass, discovery_url, "discovery document")
-    return _parse_provider_metadata(document, expected_issuer=None)
+    return _parse_provider_metadata(
+        document, expected_issuer=None, allow_http=allow_insecure_transport
+    )
 
 
 async def _async_token_request(
@@ -263,7 +302,7 @@ async def _async_token_request(
                 allow_redirects=False,
             )
     except OAuth2TokenRequestReauthError as err:
-        raise OidcTokenError("The identity provider rejected the grant") from err
+        raise OidcInvalidGrantError("The identity provider rejected the grant") from err
     except (
         TimeoutError,
         OAuth2TokenRequestConnectionError,
@@ -290,8 +329,66 @@ async def _async_token_request(
     )
 
 
-class OidcClient:
-    """Talk to an OpenID Connect provider on behalf of Home Assistant."""
+async def async_bearer_get(
+    hass: HomeAssistant,
+    url: str,
+    access_token: str,
+    *,
+    endpoint: str,
+    fetching: str,
+    headers: Mapping[str, str] | None = None,
+) -> Any:
+    """Fetch a JSON document with a bearer token, refusing redirects."""
+    label = endpoint.capitalize()
+    try:
+        async with asyncio.timeout(HTTP_TIMEOUT):
+            response = await async_oauth2_request(
+                hass,
+                {"access_token": access_token},
+                "GET",
+                url,
+                headers=headers or {},
+                allow_redirects=False,
+            )
+            status = response.status
+            if 300 <= status < 400:
+                raise OidcError(f"The {endpoint} endpoint URL redirects elsewhere")
+            body = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise OidcTransientError(f"Timeout fetching {fetching}") from err
+    except ClientError as err:
+        raise OidcTransientError(f"Error fetching {fetching}: {err}") from err
+    except ValueError as err:
+        raise OidcError(f"{label} endpoint returned invalid JSON") from err
+
+    if status in (401, 403):
+        raise OidcInvalidGrantError("The identity provider rejected the token")
+    if status >= 500:
+        raise OidcTransientError(f"{label} endpoint returned status {status}")
+    if status >= 400:
+        raise OidcError(f"{label} endpoint returned status {status}")
+    return body
+
+
+class IdentityClient(ABC):
+    """Sign users in at an identity provider."""
+
+    @abstractmethod
+    def accepts_issuer(self, issuer: str) -> bool:
+        """Return whether a stored credential issuer belongs to this client."""
+
+    @abstractmethod
+    async def async_revoke_token(self, token: str) -> None:
+        """Ask the identity provider to revoke a token, ignoring failures."""
+
+
+class OidcClient(IdentityClient):
+    """Talk to an OpenID Connect provider on behalf of Home Assistant.
+
+    A provider that bends the issuer rules overrides canonical_issuer,
+    accepts_issuer and verify_issuer_claim. They only run once the signature,
+    audience and expiry of the ID token have been verified.
+    """
 
     def __init__(
         self,
@@ -300,17 +397,22 @@ class OidcClient:
         issuer: str,
         client_id: str,
         client_secret: str | None = None,
+        discovery_url: str | None = None,
+        allow_insecure_transport: bool = False,
     ) -> None:
         """Initialize the client."""
-        _require_https(issuer, "issuer")
+        _require_https(issuer, "issuer", allow_http=allow_insecure_transport)
 
         self.hass = hass
         self.issuer = issuer
         self.client_id = client_id
         self.client_secret = client_secret
         self.discovery_url = _require_https(
-            f"{issuer.rstrip('/')}{DISCOVERY_PATH}", "discovery_url"
+            discovery_url or f"{issuer.rstrip('/')}{DISCOVERY_PATH}",
+            "discovery_url",
+            allow_http=allow_insecure_transport,
         )
+        self.allow_insecure_transport = allow_insecure_transport
 
         self._metadata: ProviderMetadata | None = None
         self._metadata_fetched_at = 0.0
@@ -332,7 +434,11 @@ class OidcClient:
             document = await _async_fetch_json(
                 self.hass, self.discovery_url, "discovery document"
             )
-            metadata = _parse_provider_metadata(document, expected_issuer=self.issuer)
+            metadata = _parse_provider_metadata(
+                document,
+                expected_issuer=self.issuer,
+                allow_http=self.allow_insecure_transport,
+            )
             self._metadata = metadata
             self._metadata_fetched_at = time.time()
             return metadata
@@ -374,6 +480,12 @@ class OidcClient:
             }
         )
 
+    async def async_refresh_token(self, refresh_token: str) -> TokenResponse:
+        """Exchange a refresh token for a fresh set of tokens."""
+        return await self._async_token_request(
+            {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        )
+
     async def _async_token_request(self, data: dict[str, str]) -> TokenResponse:
         """Post to the token endpoint and parse the response."""
         metadata = await self.async_metadata()
@@ -398,6 +510,30 @@ class OidcClient:
             )
         return client_auth(data, self.client_id, self.client_secret, method)
 
+    async def async_merge_userinfo(
+        self, claims: dict[str, Any], access_token: str
+    ) -> dict[str, Any]:
+        """Complete the ID token claims with the userinfo endpoint."""
+        metadata = await self.async_metadata()
+        if not metadata.userinfo_endpoint:
+            return claims
+
+        body = await async_bearer_get(
+            self.hass,
+            metadata.userinfo_endpoint,
+            access_token,
+            endpoint="userinfo",
+            fetching="userinfo",
+        )
+        try:
+            info: dict[str, Any] = _USERINFO_SCHEMA(body)
+        except probatio.Invalid as err:
+            raise OidcError(f"Userinfo response is invalid: {err}") from err
+        if info["sub"] != claims["sub"]:
+            raise OidcIdTokenError("Userinfo response describes a different subject")
+        return info | claims
+
+    @override
     async def async_revoke_token(self, token: str) -> None:
         """Ask the provider to revoke a token, ignoring failures."""
         try:
@@ -430,6 +566,20 @@ class OidcClient:
         raise OidcIdTokenError(
             "The provider offers no ID token signing algorithm we accept"
         )
+
+    def canonical_issuer(self, claims: Mapping[str, Any]) -> str:
+        """Return the issuer used to key credentials for verified claims."""
+        return self.issuer
+
+    @override
+    def accepts_issuer(self, issuer: str) -> bool:
+        """Return whether a stored credential issuer belongs to this client."""
+        return issuer == self.issuer
+
+    def verify_issuer_claim(self, claims: Mapping[str, Any]) -> None:
+        """Verify the issuer claim names this provider."""
+        if claims.get("iss") != self.issuer:
+            raise OidcIdTokenError("ID token issuer does not match this provider")
 
     async def _async_signing_key(self, kid: str | None) -> tuple[JWKDict, jwt.PyJWK]:
         """Return the public key for a key id, refetching the JWKS if needed."""
@@ -539,8 +689,7 @@ class OidcClient:
         except jwt.InvalidTokenError as err:
             raise OidcIdTokenError(f"ID token rejected: {err}") from err
 
-        if claims["iss"] != self.issuer:
-            raise OidcIdTokenError("ID token issuer does not match this provider")
+        self.verify_issuer_claim(claims)
 
         # With several audiences, azp has to name us so another client's token
         # cannot be replayed here. PyJWT already checked that aud includes us.
@@ -581,3 +730,89 @@ class OidcClient:
             raise OidcIdTokenError(
                 "ID token at_hash does not match the access token it came with"
             )
+
+
+class OAuth2IdentityClient(IdentityClient):
+    """Sign users in with plain OAuth2 and an account lookup of the subclass.
+
+    Without a signed ID token the identity rests on the access token alone, so
+    these accounts can only be linked.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        *,
+        issuer: str,
+        authorize_url: str,
+        token_url: str,
+        client_id: str,
+        client_secret: str | None,
+        scopes: Sequence[str] = (),
+        token_auth_method: ClientAuthMethod = "client_secret_basic",  # noqa: S107
+        allow_insecure_transport: bool = False,
+    ) -> None:
+        """Initialize the client."""
+        self.hass = hass
+        self.issuer = _require_https(
+            issuer, "issuer", allow_http=allow_insecure_transport
+        )
+        self.authorize_url = _require_https(
+            authorize_url, "authorize_url", allow_http=allow_insecure_transport
+        )
+        self.token_url = _require_https(
+            token_url, "token_url", allow_http=allow_insecure_transport
+        )
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.scopes = tuple(scopes)
+        self.token_auth_method = token_auth_method
+        self.allow_insecure_transport = allow_insecure_transport
+
+    def async_authorize_url(
+        self, *, redirect_uri: str, state: str, code_verifier: str
+    ) -> str:
+        """Return the URL to send the user to."""
+        extra = {
+            "code_challenge": compute_code_challenge(code_verifier),
+            "code_challenge_method": PKCE_CHALLENGE_METHOD,
+        }
+        if self.scopes:
+            extra["scope"] = " ".join(self.scopes)
+        return build_authorize_url(
+            self.authorize_url,
+            client_id=self.client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            extra=extra,
+        )
+
+    async def async_exchange_code(
+        self, *, code: str, redirect_uri: str, code_verifier: str
+    ) -> TokenResponse:
+        """Exchange an authorization code for tokens."""
+        payload: dict[str, str] = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+        }
+        body, headers = client_auth(
+            payload, self.client_id, self.client_secret, self.token_auth_method
+        )
+        return await _async_token_request(
+            self.hass, self.token_url, body, headers=headers
+        )
+
+    @abstractmethod
+    async def async_fetch_identity(self, access_token: str) -> tuple[str, str | None]:
+        """Return the subject and the optional account name for an access token."""
+
+    @override
+    def accepts_issuer(self, issuer: str) -> bool:
+        """Return whether a stored credential issuer belongs to this client."""
+        return issuer == self.issuer
+
+    @override
+    async def async_revoke_token(self, token: str) -> None:
+        """Do nothing; the access token is discarded after the lookup."""

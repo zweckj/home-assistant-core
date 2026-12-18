@@ -1,6 +1,7 @@
 """Constants for the OpenID Connect auth provider."""
 
 from collections.abc import Mapping
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Final
 
@@ -15,6 +16,11 @@ CONF_ISSUER: Final = "issuer"
 CONF_SUBJECT: Final = "subject"
 
 DEFAULT_SCOPES: Final = ("openid", "profile", "email")
+DEFAULT_USERNAME_CLAIM: Final = "preferred_username"
+DEFAULT_DISPLAY_NAME_CLAIM: Final = "name"
+
+GROUPS_CLAIM: Final = "groups"
+
 DISCOVERY_PATH: Final = "/.well-known/openid-configuration"
 
 HTTP_TIMEOUT: Final = 30
@@ -50,3 +56,18 @@ DEFAULT_ID_TOKEN_ALGORITHM: Final = "RS256"
 
 # The only PKCE challenge method worth having; "plain" offers no protection.
 PKCE_CHALLENGE_METHOD: Final = "S256"
+
+# How long a Home Assistant session may live before the identity provider has to
+# confirm that the user is still allowed to sign in.
+DEFAULT_REVALIDATE_INTERVAL: Final = 86400
+MIN_REVALIDATE_INTERVAL: Final = 300
+MAX_REVALIDATE_INTERVAL: Final = 30 * 86400
+
+# Try the silent refresh once this fraction of the interval has elapsed, leaving
+# room to retry before the session is hard expired.
+REVALIDATE_REFRESH_RATIO: Final = 0.5
+REVALIDATE_CHECK_INTERVAL: Final = timedelta(minutes=1)
+
+# Outlives the ten minute authorization code, so a code exchanged at the last
+# moment still finds its session.
+UNCLAIMED_SESSION_TIMEOUT: Final = timedelta(minutes=11)

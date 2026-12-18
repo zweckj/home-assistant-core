@@ -2,16 +2,22 @@
 
 import asyncio
 from dataclasses import asdict
+from datetime import timedelta
 from http import HTTPStatus
 from ipaddress import ip_address
 import json
+import time
 from typing import Any
 from unittest.mock import patch
 
-from aiohttp import ClientResponse, web
+from aiohttp import ClientResponse, ClientWebSocketResponse, WSMsgType, web
 from aiohttp.test_utils import TestClient
 import pytest
-from pytest_homeassistant.common import CLIENT_ID, CLIENT_REDIRECT_URI
+from pytest_homeassistant.common import (
+    CLIENT_ID,
+    CLIENT_REDIRECT_URI,
+    async_fire_time_changed,
+)
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
 from pytest_homeassistant.typing import ClientSessionGenerator
 from webauthn.authentication.verify_authentication_response import (
@@ -25,13 +31,22 @@ from homeassistant.auth import AuthManagerFlowManager
 from homeassistant.auth.const import LOGIN_CALLBACK_PATH
 from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.oidc import OidcAuthProvider
-from homeassistant.auth.providers.oidc.client import TokenResponse
-from homeassistant.auth.providers.oidc.spec import IdentityProvider, OpenIDConnect
+from homeassistant.auth.providers.oidc.client import OidcTransientError, TokenResponse
+from homeassistant.auth.providers.oidc.spec import (
+    AccountPolicy,
+    IdentityProvider,
+    OpenIDConnect,
+)
 from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
 from homeassistant.components.auth import indieauth
+from homeassistant.components.websocket_api import (
+    auth as websocket_auth,
+    http as websocket_http,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import async_process_ha_core_config
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 
 from . import BASE_CONFIG, async_setup_auth
 
@@ -1089,23 +1104,17 @@ async def _setup_oidc(
     aioclient_mock.get(f"{_OIDC_ISSUER}/jwks", json={"keys": []})
 
     client = await async_setup_auth(hass, aiohttp_client, [{"type": "oidc"}])
-    root = hass.auth.auth_providers[0]
-    assert isinstance(root, OidcAuthProvider)
-    await root.async_register_identity_provider(
+    await hass.auth.auth_providers[0].async_register_identity_provider(
         _OIDC_IDP_ID,
         domain="openid_connect",
         title="Example ID",
         spec=IdentityProvider(
-            client_id="home-assistant", protocol=OpenIDConnect(issuer=_OIDC_ISSUER)
-        ),
-    )
-    provider = root.async_get_child_provider(_OIDC_IDP_ID)
-    assert provider is not None
-    user = await hass.auth.async_create_user("Alice")
-    await hass.auth.async_link_user(
-        user,
-        provider.async_create_credentials(
-            {"issuer": _OIDC_ISSUER, "subject": "user-1234"}
+            client_id="home-assistant",
+            protocol=OpenIDConnect(
+                issuer=_OIDC_ISSUER, admin_group="home_assistant_admin"
+            ),
+            accounts=AccountPolicy.PROVISION,
+            revalidate_interval=timedelta(hours=1),
         ),
     )
     return client
@@ -1238,6 +1247,153 @@ async def test_oidc_complete_http_login(
     refresh_token = hass.auth.async_validate_access_token(tokens["access_token"])
     assert refresh_token is not None
     assert refresh_token.user.name == "Alice"
+
+
+_OIDC_CLAIMS = {
+    "iss": _OIDC_ISSUER,
+    "sub": "user-1234",
+    "name": "Alice",
+    "preferred_username": "alice",
+}
+
+
+async def _oidc_sign_in(hass: HomeAssistant, client: TestClient, **claims: Any) -> str:
+    """Complete a browser login and return a Home Assistant access token."""
+    root = hass.auth.auth_providers[0]
+    assert isinstance(root, OidcAuthProvider)
+    provider = root.async_get_child_provider(_OIDC_IDP_ID)
+    assert provider is not None
+    state = await _start_oidc_login(client)
+    oidc_client = provider.async_client()
+
+    with (
+        patch.object(
+            oidc_client,
+            "async_exchange_code",
+            return_value=TokenResponse(
+                access_token="idp-access-token",
+                id_token="id-token",
+                refresh_token="idp-refresh-token",
+            ),
+        ),
+        patch.object(
+            oidc_client, "async_verify_id_token", return_value=_OIDC_CLAIMS | claims
+        ),
+    ):
+        resp = await client.get(
+            f"{LOGIN_CALLBACK_PATH}?code=the-code&state={state}", allow_redirects=False
+        )
+        flow_id = URL(resp.headers["location"]).query["flow_id"]
+        resp = await client.post(
+            f"/auth/login_flow/{flow_id}", json={"client_id": CLIENT_ID}
+        )
+
+    resp = await client.post(
+        "/auth/token",
+        data={
+            "client_id": CLIENT_ID,
+            "grant_type": "authorization_code",
+            "code": (await resp.json())["result"],
+        },
+    )
+    assert resp.status == HTTPStatus.OK
+    return (await resp.json())["access_token"]
+
+
+async def _authenticated_socket(
+    client: TestClient, access_token: str
+) -> ClientWebSocketResponse:
+    """Return a WebSocket connection authenticated with an access token."""
+    websocket = await client.ws_connect(websocket_http.URL)
+    assert (await websocket.receive_json())["type"] == websocket_auth.TYPE_AUTH_REQUIRED
+    await websocket.send_json(
+        {"type": websocket_auth.TYPE_AUTH, "access_token": access_token}
+    )
+    assert (await websocket.receive_json())["type"] == websocket_auth.TYPE_AUTH_OK
+    return websocket
+
+
+async def _fire_event(websocket: ClientWebSocketResponse, message_id: int) -> Any:
+    """Run a command over the connection that only an administrator may run."""
+    await websocket.send_json(
+        {"id": message_id, "type": "fire_event", "event_type": "test_event"}
+    )
+    return await websocket.receive_json()
+
+
+async def test_oidc_withdrawing_admin_reaches_an_open_connection(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Test a demotion takes effect on a connection that is already open."""
+    assert await async_setup_component(hass, "websocket_api", {})
+    client = await _setup_oidc(hass, aiohttp_client, aioclient_mock)
+    # Owners are never demoted, and the first account created owns the instance.
+    await hass.auth.async_create_user("Owner")
+    access_token = await _oidc_sign_in(hass, client, groups=["home_assistant_admin"])
+    websocket = await _authenticated_socket(client, access_token)
+    assert (await _fire_event(websocket, 1))["success"]
+
+    root = hass.auth.auth_providers[0]
+    assert isinstance(root, OidcAuthProvider)
+    provider = root.async_get_child_provider(_OIDC_IDP_ID)
+    assert provider is not None
+    oidc_client = provider.async_client()
+    session = next(iter(root.data.sessions.values()))
+    session.refresh_after = time.time() - 1
+
+    with (
+        patch.object(
+            oidc_client,
+            "async_refresh_token",
+            return_value=TokenResponse(access_token="at2", id_token="id-token-2"),
+        ),
+        patch.object(
+            oidc_client,
+            "async_verify_id_token",
+            return_value=_OIDC_CLAIMS | {"groups": []},
+        ),
+    ):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=6))
+        await hass.async_block_till_done()
+
+    result = await _fire_event(websocket, 2)
+    assert not result["success"]
+    assert result["error"]["code"] == "unauthorized"
+
+
+async def test_oidc_deadline_disconnects_an_open_connection(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Test the deadline closes a connection the identity provider disowned."""
+    assert await async_setup_component(hass, "websocket_api", {})
+    client = await _setup_oidc(hass, aiohttp_client, aioclient_mock)
+    access_token = await _oidc_sign_in(hass, client)
+    websocket = await _authenticated_socket(client, access_token)
+
+    root = hass.auth.auth_providers[0]
+    assert isinstance(root, OidcAuthProvider)
+    provider = root.async_get_child_provider(_OIDC_IDP_ID)
+    assert provider is not None
+    assert root.data is not None
+    session = next(iter(root.data.sessions.values()))
+    session.refresh_after = time.time() - 1
+    session.revalidate_after = time.time() - 1
+
+    with patch.object(
+        provider.async_client(),
+        "async_refresh_token",
+        side_effect=OidcTransientError("Provider is down"),
+    ):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=6))
+        await hass.async_block_till_done()
+
+    assert not root.data.sessions
+    assert hass.auth.async_validate_access_token(access_token) is None
+    assert (await websocket.receive()).type is WSMsgType.CLOSE
 
 
 async def test_concurrent_oidc_finish_posts_execute_once(

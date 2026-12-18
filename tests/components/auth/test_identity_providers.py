@@ -1,5 +1,6 @@
 """Tests for auth identity provider platform bridge."""
 
+from datetime import timedelta
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -20,6 +21,7 @@ from homeassistant import auth, config_entries
 from homeassistant.auth.const import LOGIN_CALLBACK_PATH
 from homeassistant.auth.providers.oidc import OidcAuthProvider, async_get_provider
 from homeassistant.components.auth import (
+    AccountPolicy,
     IdentityProvider,
     OpenIDConnect,
     async_get_redirect_uris,
@@ -34,7 +36,16 @@ from homeassistant.helpers.network import NoURLAvailableError
 from homeassistant.setup import async_setup_component
 
 from . import async_setup_auth
-from .common import FakeOpenIDProvider, async_link, async_sign_in
+from .common import (
+    PROFILE_AUTHORIZE_URL,
+    PROFILE_TOKEN_URL,
+    PROFILE_URL,
+    FakeOAuth2ProfileProvider,
+    FakeOpenIDProvider,
+    ProfileProtocol,
+    async_link,
+    async_sign_in,
+)
 
 DOMAIN = "test_idp"
 ISSUER = "https://idp.example.com"
@@ -58,9 +69,20 @@ async def _async_unload_entry_success(
     """Unload a mock entry."""
 
 
-def _oidc_spec(*, client_id: str = CLIENT_ID) -> IdentityProvider:
+def _oidc_spec(
+    *,
+    accounts: AccountPolicy = AccountPolicy.LINK,
+    client_id: str = CLIENT_ID,
+) -> IdentityProvider:
     """Return a valid OIDC identity provider spec."""
-    return IdentityProvider(client_id=client_id, protocol=OpenIDConnect(issuer=ISSUER))
+    return IdentityProvider(
+        client_id=client_id,
+        protocol=OpenIDConnect(issuer=ISSUER),
+        accounts=accounts,
+        revalidate_interval=timedelta(hours=1)
+        if accounts is AccountPolicy.PROVISION
+        else None,
+    )
 
 
 def _mock_platform(
@@ -382,13 +404,13 @@ async def test_get_identity_provider_exception_creates_issue(
     )
 
 
-async def test_custom_integration_is_ignored(
+async def test_custom_integration_warning_logged_once(
     hass: HomeAssistant,
     aiohttp_client: ClientSessionGenerator,
     aioclient_mock: AiohttpClientMocker,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test only built-in integrations may decide who signs in."""
+    """Test custom identity provider integrations log a warning once."""
     await _setup_auth_with_oidc(hass, aiohttp_client, aioclient_mock)
     entry = _entry()
     entry.add_to_hass(hass)
@@ -396,10 +418,39 @@ async def test_custom_integration_is_ignored(
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    hass.config_entries.async_update_entry(entry, title="Another title")
+    await hass.async_block_till_done()
+
+    assert caplog.text.count("has not been reviewed by Home Assistant") == 1
+
+
+async def test_custom_integration_cannot_bring_a_protocol(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    caplog: pytest.LogCaptureFixture,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """Test custom integrations are limited to the OpenID Connect protocol."""
+    await _setup_auth_with_oidc(hass, aiohttp_client, aioclient_mock)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    _mock_platform(
+        hass,
+        IdentityProvider(client_id=CLIENT_ID, protocol=ProfileProtocol()),
+        built_in=False,
+    )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
 
     assert entry.entry_id not in _root(hass).identity_provider_ids
-    assert "Ignoring the sign-in configuration of the custom integration" in (
-        caplog.text
+    assert "may only use the OpenIDConnect protocol" in caplog.text
+    assert (
+        issue_registry.async_get_issue(
+            "auth", f"invalid_identity_provider_{entry.entry_id}"
+        )
+        is not None
     )
 
 
@@ -510,3 +561,66 @@ async def test_openid_connect_link_helper(
     assert unlinked["type"] == "abort"
     assert unlinked["reason"] == "user_not_allowed"
     assert resp.status == HTTPStatus.OK
+
+
+async def test_openid_connect_provision_helper(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Test OpenIDConnect PROVISION specs create a user."""
+    fake = FakeOpenIDProvider(aioclient_mock, ISSUER)
+    client = await _setup_auth_with_oidc(
+        hass, aiohttp_client, aioclient_mock, fake=fake
+    )
+    entry = _entry()
+    entry.add_to_hass(hass)
+    _mock_platform(hass, _oidc_spec(accounts=AccountPolicy.PROVISION))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    step = await async_sign_in(client, entry.entry_id, fake)
+    resp = await client.post(
+        "/auth/token",
+        data={
+            "client_id": CLIENT_ID,
+            "grant_type": "authorization_code",
+            "code": step["result"],
+        },
+    )
+
+    assert resp.status == HTTPStatus.OK
+    tokens = await resp.json()
+    refresh_token = hass.auth.async_validate_access_token(tokens["access_token"])
+    assert refresh_token is not None
+    assert refresh_token.user.name == "Alice"
+
+
+async def test_oauth2_protocol_links_and_signs_in(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Test a built-in integration's own protocol can link and then sign in."""
+    fake = FakeOAuth2ProfileProvider(
+        aioclient_mock,
+        authorize_url=PROFILE_AUTHORIZE_URL,
+        token_url=PROFILE_TOKEN_URL,
+        profile_url=PROFILE_URL,
+    )
+    client = await _setup_auth_with_oidc(hass, aiohttp_client, aioclient_mock)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    _mock_platform(
+        hass, IdentityProvider(client_id=CLIENT_ID, protocol=ProfileProtocol())
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    user = await hass.auth.async_create_user("Alice")
+    refresh_token = await hass.auth.async_create_refresh_token(user, CLIENT_ID)
+    access_token = hass.auth.async_create_access_token(refresh_token)
+
+    await async_link(client, entry.entry_id, fake, access_token)
+    step = await async_sign_in(client, entry.entry_id, fake)
+
+    assert step["type"] == "create_entry"

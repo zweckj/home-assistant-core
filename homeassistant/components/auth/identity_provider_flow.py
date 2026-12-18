@@ -5,8 +5,8 @@ schemas and points `identity_provider` at the spec builder of its
 `identity_provider.py` platform. The base owns every step: it aborts when
 the engine is off or no URL is available, shows the redirect URIs to
 register, validates the spec through the engine, maps validation reasons to
-form errors and never shows a stored client secret again. Brand specific
-behaviour is limited to resolving the user step input.
+form errors, never shows a stored client secret again and runs the options
+flow. Brand specific behaviour is limited to resolving the user step input.
 """
 
 from abc import ABCMeta, abstractmethod
@@ -17,12 +17,18 @@ from typing import Any, override
 
 import probatio
 
+from homeassistant import data_entry_flow
 from homeassistant.auth.providers.oidc import (
     IdentityProvider,
     IdentityProviderError,
     async_validate_identity_provider,
 )
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_CLIENT_SECRET
 from homeassistant.core import HomeAssistant, callback
 
@@ -101,6 +107,8 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     DATA_SCHEMA: probatio.Schema
     # The reconfigure form always asks for the client secret again.
     RECONFIGURE_SCHEMA: probatio.Schema | None = None
+    # Options form; without one the entry has no options flow.
+    OPTIONS_SCHEMA: probatio.Schema | None = None
     # Description placeholders of the user step besides `redirect_uris`.
     USER_PLACEHOLDERS: Mapping[str, str] = {}
     # Entry data keys shown as description placeholders of the reconfigure step.
@@ -134,6 +142,22 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
         IdentityProviderError from discovery through to show its reason.
         """
         return IdentityProviderSetup(title=self.TITLE, data=user_input)
+
+    @classmethod
+    @callback
+    @override
+    def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
+        """Return whether the entry has an options flow."""
+        return cls.OPTIONS_SCHEMA is not None
+
+    @classmethod
+    @callback
+    @override
+    def async_get_options_flow(cls, config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow."""
+        if cls.OPTIONS_SCHEMA is None:
+            raise data_entry_flow.UnknownHandler
+        return IdentityProviderOptionsFlow(cls.OPTIONS_SCHEMA, cls)
 
     @classmethod
     async def async_validate(
@@ -224,4 +248,35 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
             description_placeholders={
                 key: str(entry.data[key]) for key in self.RECONFIGURE_PLACEHOLDERS
             },
+        )
+
+
+class IdentityProviderOptionsFlow(OptionsFlow):
+    """Options flow validating the spec built from the new options."""
+
+    def __init__(
+        self, schema: probatio.Schema, flow: type[IdentityProviderConfigFlow]
+    ) -> None:
+        """Initialize the options flow."""
+        self._schema = schema
+        self._flow = flow
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the options step."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors = await self._flow.async_validate(
+                self.hass, self.config_entry.data, user_input
+            )
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                self._schema, user_input or self.config_entry.options
+            ),
+            errors=errors,
         )
