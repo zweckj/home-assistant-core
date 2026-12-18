@@ -1,9 +1,11 @@
 """Tests for the mfa setup flow."""
 
+from freezegun.api import FrozenDateTimeFactory
+import pytest
 from pytest_homeassistant.common import CLIENT_ID, MockUser, ensure_auth_manager_loaded
 from pytest_homeassistant.typing import WebSocketGenerator
 
-from homeassistant.auth import auth_manager_from_config
+from homeassistant.auth import STEP_UP_VALIDITY, auth_manager_from_config
 from homeassistant.components.auth import DOMAIN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -125,3 +127,27 @@ async def test_ws_setup_depose_mfa(
     assert result["id"] == 14
     assert result["success"]
     assert result["result"] == "done"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param({"type": "auth/setup_mfa", "mfa_module_id": "totp"}, id="setup"),
+        pytest.param({"type": "auth/depose_mfa", "mfa_module_id": "totp"}, id="depose"),
+    ],
+)
+async def test_ws_mfa_changes_need_a_step_up(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    command: dict[str, str],
+) -> None:
+    """Test a session that didn't prove its user lately can't change its second factor."""
+    await async_setup_component(hass, DOMAIN, {"http": {}})
+    client = await hass_ws_client(hass)
+    freezer.tick(STEP_UP_VALIDITY)
+
+    await client.send_json_auto_id(command)
+
+    result = await client.receive_json()
+    assert result["error"]["code"] == "step_up_required"

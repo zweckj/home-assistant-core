@@ -76,6 +76,11 @@ def websocket_setup_mfa(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Return a setup flow for mfa auth module."""
+    # A second factor of its own would let a stolen session keep signing in.
+    if "flow_id" not in msg:
+        hass.auth.async_require_step_up_or_deprecate(
+            connection.refresh_token_id, msg["type"]
+        )
 
     async def async_setup_flow(msg: dict[str, Any]) -> None:
         """Return a setup flow for mfa auth module."""
@@ -116,6 +121,8 @@ def websocket_setup_mfa(
     }
 )
 @websocket_api.ws_require_user(allow_system_user=False)
+# Removing a second factor weakens the sign in.
+@websocket_api.require_step_up_or_deprecate
 def websocket_depose_mfa(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
