@@ -37,6 +37,8 @@ def async_setup(hass: HomeAssistant) -> bool:
     }
 )
 @websocket_api.require_admin
+# Setting a password would let the session step up with it.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_create(
     hass: HomeAssistant,
@@ -91,6 +93,9 @@ async def websocket_create(
     }
 )
 @websocket_api.require_admin
+# Removing a password could leave a session that didn't use it nothing to step
+# up with, which counts its sign in instead.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_delete(
     hass: HomeAssistant,
@@ -153,8 +158,8 @@ async def websocket_change_password(
         return
 
     try:
-        await provider.async_verify_step_up(
-            user, {"password": msg["current_password"]}, None
+        await hass.auth.async_verify_user(
+            user, provider, {"password": msg["current_password"]}, None
         )
     except InvalidStepUpError:
         connection.send_error(
@@ -177,6 +182,8 @@ async def websocket_change_password(
     }
 )
 @websocket_api.require_admin
+# Setting a password would let the session step up with it.
+@websocket_api.require_step_up_or_deprecate
 @websocket_api.async_response
 async def websocket_admin_change_password(
     hass: HomeAssistant,

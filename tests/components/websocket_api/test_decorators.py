@@ -1,5 +1,6 @@
 """Test decorators."""
 
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from pytest_homeassistant.common import MockUser
 from pytest_homeassistant.typing import MockHAClientWebSocket, WebSocketGenerator
 
 from homeassistant.components import http, websocket_api
+from homeassistant.components.websocket_api.const import WebSocketCommandHandler
 from homeassistant.const import HASSIO_USER_NAME
 from homeassistant.core import HomeAssistant
 
@@ -225,6 +227,15 @@ async def test_supervisor_only_allows_supervisor(
 
 
 @pytest.mark.parametrize(
+    "require_step_up",
+    [
+        pytest.param(websocket_api.require_step_up, id="require"),
+        pytest.param(
+            websocket_api.require_step_up_or_deprecate, id="require-or-deprecate"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     ("stepped_up", "success"),
     [
         pytest.param(True, True, id="stepped-up"),
@@ -234,12 +245,13 @@ async def test_supervisor_only_allows_supervisor(
 async def test_require_step_up(
     hass: HomeAssistant,
     websocket_client: MockHAClientWebSocket,
+    require_step_up: Callable[[WebSocketCommandHandler], WebSocketCommandHandler],
     stepped_up: bool,
     success: bool,
 ) -> None:
     """Test a command needing a step up only runs after one."""
 
-    @websocket_api.require_step_up
+    @require_step_up
     @websocket_api.websocket_command({"type": "test-require-step-up"})
     def require_step_up_request(
         hass: HomeAssistant,
@@ -250,7 +262,7 @@ async def test_require_step_up(
 
     websocket_api.async_register_command(hass, require_step_up_request)
 
-    with patch.object(hass.auth, "async_consume_step_up", return_value=stepped_up):
+    with patch.object(hass.auth, "async_has_step_up", return_value=stepped_up):
         await websocket_client.send_json({"id": 5, "type": "test-require-step-up"})
         msg = await websocket_client.receive_json()
 

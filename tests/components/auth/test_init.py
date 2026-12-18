@@ -14,7 +14,7 @@ import pytest
 from pytest_homeassistant.common import CLIENT_ID, CLIENT_REDIRECT_URI, MockUser
 from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerator
 
-from homeassistant.auth import InvalidAuthError
+from homeassistant.auth import STEP_UP_VALIDITY, InvalidAuthError
 from homeassistant.auth.models import (
     TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
     TOKEN_TYPE_NORMAL,
@@ -26,6 +26,7 @@ from homeassistant.components import auth
 from homeassistant.components.auth import DOMAIN
 from homeassistant.components.http.const import MAX_UNAUTHENTICATED_BODY_SIZE
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from homeassistant.util.dt import utcnow
 
@@ -625,111 +626,46 @@ async def test_ws_long_lived_access_token(
     assert refresh_token.client_icon is None
 
 
-async def test_ws_step_up(
+async def test_ws_long_lived_access_token_without_step_up_is_deprecated(
     hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
     hass_ws_client: WebSocketGenerator,
     hass_access_token: str,
-    local_auth: prov_ha.HassAuthProvider,
+    issue_registry: ir.IssueRegistry,
 ) -> None:
-    """Test a step up proof unlocks exactly one sensitive change."""
+    """Test creating a token without a step up still works, raising a repair issue."""
     assert await async_setup_component(hass, DOMAIN, {"http": {}})
-    await hass.async_add_executor_job(local_auth.data.add_auth, "admin", "test-pass")
-    refresh_token_id = hass.auth.async_validate_access_token(hass_access_token).id
+    session = hass.auth.async_validate_access_token(hass_access_token)
     ws_client = await hass_ws_client(hass, hass_access_token)
+    issue_id = f"deprecated_long_lived_access_token_without_step_up_{session.id}"
 
-    await ws_client.send_json(
-        {"id": 5, "type": "auth/step_up/start", "handler": ["homeassistant", None]}
-    )
-    result = await ws_client.receive_json()
-    assert result["success"], result
-    assert result["result"] == {}
-
-    await ws_client.send_json(
-        {
-            "id": 6,
-            "type": "auth/step_up",
-            "handler": ["homeassistant", None],
-            "data": {"password": "wrong-pass"},
-        }
-    )
-    result = await ws_client.receive_json()
-    assert not result["success"]
-    assert result["error"]["code"] == "invalid_step_up"
-    assert not hass.auth.async_consume_step_up(refresh_token_id)
-
-    await ws_client.send_json(
-        {
-            "id": 7,
-            "type": "auth/step_up",
-            "handler": ["homeassistant", None],
-            "data": {"password": "test-pass"},
-        }
-    )
-    result = await ws_client.receive_json()
-    assert result["success"], result
-
-    assert hass.auth.async_consume_step_up(refresh_token_id)
-    # The proof is used up by the change it unlocked.
-    assert not hass.auth.async_consume_step_up(refresh_token_id)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        pytest.param({"type": "auth/step_up/start"}, id="start"),
-        pytest.param(
-            {"type": "auth/step_up", "data": {"password": "test-pass"}}, id="verify"
-        ),
-    ],
-)
-async def test_ws_step_up_needs_a_provider_of_the_user(
-    hass: HomeAssistant,
-    hass_ws_client: WebSocketGenerator,
-    hass_access_token: str,
-    payload: dict[str, Any],
-) -> None:
-    """Test only a provider that can verify the user is accepted."""
-    assert await async_setup_component(hass, DOMAIN, {"http": {}})
-    ws_client = await hass_ws_client(hass, hass_access_token)
-
-    await ws_client.send_json(
-        {"id": 5, "handler": ["insecure_example", None], **payload}
-    )
-    result = await ws_client.receive_json()
-    assert not result["success"]
-    assert result["error"]["code"] == "invalid_provider"
-
-
-async def test_ws_step_up_refuses_long_lived_access_token(
-    hass: HomeAssistant,
-    hass_ws_client: WebSocketGenerator,
-    hass_admin_user: MockUser,
-    hass_admin_credential: Credentials,
-) -> None:
-    """Test a long-lived access token cannot earn a step up proof."""
-    assert await async_setup_component(hass, DOMAIN, {"http": {}})
-    await hass.auth.async_link_user(hass_admin_user, hass_admin_credential)
-    refresh_token = await hass.auth.async_create_refresh_token(
-        hass_admin_user,
-        client_name="Script",
-        token_type=TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
-    )
-    ws_client = await hass_ws_client(
-        hass, hass.auth.async_create_access_token(refresh_token)
-    )
-
+    # Right after signing in, as clients usually do, nothing is deprecated.
     await ws_client.send_json(
         {
             "id": 5,
-            "type": "auth/step_up",
-            "handler": ["homeassistant", None],
-            "data": {"password": "test-pass"},
+            "type": "auth/long_lived_access_token",
+            "client_name": "Now",
+            "lifespan": 1,
         }
     )
-    result = await ws_client.receive_json()
-    assert not result["success"]
-    assert result["error"]["code"] == "invalid_step_up"
-    assert not hass.auth.async_consume_step_up(refresh_token.id)
+    assert (await ws_client.receive_json())["success"]
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+    freezer.tick(STEP_UP_VALIDITY)
+    await ws_client.send_json(
+        {
+            "id": 6,
+            "type": "auth/long_lived_access_token",
+            "client_name": "Later",
+            "lifespan": 1,
+        }
+    )
+    assert (await ws_client.receive_json())["success"]
+
+    issue = issue_registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.breaks_in_ha_version == "2027.5.0"
+    assert issue.translation_placeholders == {"client": CLIENT_ID}
 
 
 async def test_ws_refresh_tokens(
@@ -1393,6 +1329,163 @@ async def test_auth_code_unexpected_verifier_rejected(
     result = await resp.json()
     assert result["error"] == "invalid_request"
     assert "no code challenge was present" in result["error_description"]
+
+
+async def test_ws_step_up(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    local_auth: prov_ha.HassAuthProvider,
+) -> None:
+    """Test a step up opens a window for sensitive changes."""
+    assert await async_setup_component(hass, DOMAIN, {"http": {}})
+    await hass.async_add_executor_job(local_auth.data.add_auth, "admin", "test-pass")
+    refresh_token_id = hass.auth.async_validate_access_token(hass_access_token).id
+    ws_client = await hass_ws_client(hass, hass_access_token)
+    # Long enough after signing in that only a step up counts.
+    freezer.tick(STEP_UP_VALIDITY)
+
+    await ws_client.send_json(
+        {"id": 5, "type": "auth/step_up/start", "handler": ["homeassistant", None]}
+    )
+    result = await ws_client.receive_json()
+    assert result["success"], result
+    assert result["result"] == {}
+
+    await ws_client.send_json(
+        {
+            "id": 6,
+            "type": "auth/step_up",
+            "handler": ["homeassistant", None],
+            "data": {"password": "wrong-pass"},
+        }
+    )
+    result = await ws_client.receive_json()
+    assert not result["success"]
+    assert result["error"]["code"] == "invalid_step_up"
+    assert not hass.auth.async_has_step_up(refresh_token_id)
+
+    await ws_client.send_json(
+        {
+            "id": 7,
+            "type": "auth/step_up",
+            "handler": ["homeassistant", None],
+            "data": {"password": "test-pass"},
+        }
+    )
+    result = await ws_client.receive_json()
+    assert result["success"], result
+
+    assert hass.auth.async_has_step_up(refresh_token_id)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"type": "auth/step_up/start"}, id="start"),
+        pytest.param(
+            {"type": "auth/step_up", "data": {"password": "test-pass"}}, id="verify"
+        ),
+    ],
+)
+async def test_ws_step_up_needs_a_provider_of_the_user(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    payload: dict[str, Any],
+) -> None:
+    """Test only a provider that can verify the user is accepted."""
+    assert await async_setup_component(hass, DOMAIN, {"http": {}})
+    ws_client = await hass_ws_client(hass, hass_access_token)
+
+    await ws_client.send_json(
+        {"id": 5, "handler": ["insecure_example", None], **payload}
+    )
+    result = await ws_client.receive_json()
+    assert not result["success"]
+    assert result["error"]["code"] == "invalid_provider"
+
+
+async def test_ws_step_up_status(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+    hass_access_token: str,
+    local_auth: prov_ha.HassAuthProvider,
+) -> None:
+    """Test the status tells if the step up window is open and how to open it."""
+    assert await async_setup_component(hass, DOMAIN, {"http": {}})
+    await hass.async_add_executor_job(local_auth.data.add_auth, "admin", "test-pass")
+    refresh_token = hass.auth.async_validate_access_token(hass_access_token)
+    ws_client = await hass_ws_client(hass, hass_access_token)
+
+    # Signing in with the password opened the window.
+    await ws_client.send_json({"id": 4, "type": "auth/step_up/status"})
+    result = await ws_client.receive_json()
+    assert result["result"] == {
+        "expires_at": (refresh_token.created_at + STEP_UP_VALIDITY).isoformat(),
+        "handlers": [["homeassistant", None]],
+    }
+
+    freezer.tick(STEP_UP_VALIDITY)
+    await ws_client.send_json({"id": 5, "type": "auth/step_up/status"})
+    result = await ws_client.receive_json()
+    assert result["result"] == {
+        "expires_at": None,
+        "handlers": [["homeassistant", None]],
+    }
+
+    await ws_client.send_json(
+        {
+            "id": 6,
+            "type": "auth/step_up",
+            "handler": ["homeassistant", None],
+            "data": {"password": "test-pass"},
+        }
+    )
+    assert (await ws_client.receive_json())["success"]
+    await ws_client.send_json({"id": 7, "type": "auth/step_up/status"})
+    result = await ws_client.receive_json()
+
+    assert result["result"]["expires_at"] == (utcnow() + STEP_UP_VALIDITY).isoformat()
+
+
+async def test_ws_step_up_refuses_long_lived_access_token(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_admin_user: MockUser,
+    hass_admin_credential: Credentials,
+) -> None:
+    """Test a long-lived access token cannot earn a step up proof."""
+    assert await async_setup_component(hass, DOMAIN, {"http": {}})
+    await hass.auth.async_link_user(hass_admin_user, hass_admin_credential)
+    refresh_token = await hass.auth.async_create_refresh_token(
+        hass_admin_user,
+        client_name="Script",
+        token_type=TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
+    )
+    ws_client = await hass_ws_client(
+        hass, hass.auth.async_create_access_token(refresh_token)
+    )
+
+    await ws_client.send_json(
+        {
+            "id": 5,
+            "type": "auth/step_up",
+            "handler": ["homeassistant", None],
+            "data": {"password": "test-pass"},
+        }
+    )
+    result = await ws_client.receive_json()
+    assert not result["success"]
+    assert result["error"]["code"] == "invalid_step_up"
+    assert hass.auth.async_get_step_up_expiry(refresh_token.id) is None
+
+    # Its status offers no way to step up either.
+    await ws_client.send_json({"id": 6, "type": "auth/step_up/status"})
+    result = await ws_client.receive_json()
+    assert result["result"] == {"expires_at": None, "handlers": []}
 
 
 @pytest.mark.parametrize(
