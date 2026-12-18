@@ -1,6 +1,8 @@
 """Shared test fixtures for Home Assistant."""
 
+from collections.abc import Generator
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -22,6 +24,22 @@ async def oidc_auth(hass: HomeAssistant) -> oidc.OidcAuthProvider:
     await prv.async_initialize()
     hass.auth._providers[(prv.type, prv.id)] = prv
     return prv
+
+
+@pytest.fixture
+def sign_in_external_url(hass: HomeAssistant) -> None:
+    """Set the external URL that sign-in redirect URIs are built from."""
+    hass.config.external_url = "https://example.com"
+
+
+@pytest.fixture
+def mock_validate_identity_provider() -> Generator[AsyncMock]:
+    """Mock the identity provider validation of the sign-in config flows."""
+    with patch(
+        "homeassistant.components.auth.identity_provider_flow.async_validate_identity_provider",
+        new_callable=AsyncMock,
+    ) as mock:
+        yield mock
 
 
 @pytest.fixture
