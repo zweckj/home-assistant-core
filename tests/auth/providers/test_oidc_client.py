@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+from yarl import URL
 
 from homeassistant.auth.providers.oidc.client import (
     Identity,
@@ -169,6 +170,39 @@ async def test_oidc_metadata_refuses_redirects(
 
     with pytest.raises(OidcDiscoveryError, match="redirects"):
         await client.async_metadata()
+
+
+async def test_revocation_posts_the_refresh_token(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test a refresh token is revoked at the advertised endpoint."""
+    aioclient_mock.get(
+        DISCOVERY_URL,
+        json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
+    )
+    aioclient_mock.post(f"{ISSUER}/revoke")
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    await client.async_revoke_token("refresh")
+
+    assert aioclient_mock.mock_calls[-1][1] == URL(f"{ISSUER}/revoke")
+    assert aioclient_mock.mock_calls[-1][2] == {
+        "token": "refresh",
+        "token_type_hint": "refresh_token",
+        "client_id": CLIENT_ID,
+    }
+
+
+async def test_revocation_without_an_endpoint_does_nothing(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Test nothing is sent to a provider that offers no revocation."""
+    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
+    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
+
+    await client.async_revoke_token("refresh")
+
+    assert not any(call[0] == "POST" for call in aioclient_mock.mock_calls)
 
 
 def test_oidc_client_requires_an_https_issuer(hass: HomeAssistant) -> None:
