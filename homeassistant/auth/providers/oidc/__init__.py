@@ -6,14 +6,22 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import logging
 import secrets
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
 from weakref import WeakValueDictionary
 
+from aiooidc.rp import (
+    OidcError,
+    OidcTransientError,
+    ProviderMetadata,
+    RelyingParty,
+    discover,
+    generate_code_verifier,
+)
 import probatio
 
 from homeassistant.const import CONF_ID
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.oauth2 import generate_code_verifier
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from ... import InvalidAuthError, LastLoginMethodError
 from ...models import (
@@ -25,13 +33,6 @@ from ...models import (
     UserMeta,
 )
 from .. import AUTH_PROVIDER_SCHEMA, AUTH_PROVIDERS, AuthProvider, LoginFlow
-from .client import (
-    OidcClient,
-    OidcError,
-    OidcTransientError,
-    ProviderMetadata,
-    async_discover,
-)
 from .const import CONF_ISSUER, CONF_SUBJECT, PROVIDER_TYPE
 from .spec import (
     IdentityProvider,
@@ -83,17 +84,26 @@ def _claim_as_str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _build_client(hass: HomeAssistant, spec: IdentityProvider) -> OidcClient:
+def _build_client(hass: HomeAssistant, spec: IdentityProvider) -> RelyingParty:
     """Return the protocol client for a validated spec."""
     try:
-        return OidcClient(
-            hass,
+        return RelyingParty(
             issuer=spec.protocol.issuer,
             client_id=spec.client_id,
             client_secret=spec.client_secret,
+            scopes=spec.protocol.scopes,
+            session=async_get_clientsession(hass),
         )
     except OidcError as err:
         raise IdentityProviderError("invalid_spec", str(err)) from err
+
+
+async def _async_revoke(client: RelyingParty, token: str) -> None:
+    """Ask the identity provider to revoke a token, ignoring failures."""
+    try:
+        await client.revoke(token)
+    except OidcError as err:
+        _LOGGER.debug("Could not revoke token at the identity provider: %s", err)
 
 
 @contextmanager
@@ -112,7 +122,7 @@ async def async_discover_identity_provider(
 ) -> ProviderMetadata:
     """Fetch and validate an OpenID Connect discovery document."""
     with _discovery_errors():
-        return await async_discover(hass, discovery_url)
+        return await discover(discovery_url, session=async_get_clientsession(hass))
 
 
 async def async_validate_identity_provider(
@@ -122,7 +132,7 @@ async def async_validate_identity_provider(
     validated = validate_identity_provider(spec)
     client = _build_client(hass, validated)
     with _discovery_errors():
-        await client.async_metadata()
+        await client.metadata()
     return validated
 
 
@@ -289,7 +299,7 @@ class OidcIdentityProvider(AuthProvider):
         self.record = record
         self._title: str | None = None
         self._spec: IdentityProvider | None = None
-        self._client: OidcClient | None = None
+        self._client: RelyingParty | None = None
         self.generation = 0
         self._pending_credentials: WeakValueDictionary[tuple[str, str], Credentials] = (
             WeakValueDictionary()
@@ -326,7 +336,7 @@ class OidcIdentityProvider(AuthProvider):
         title: str,
         spec: IdentityProvider,
         record: IdentityProviderRecord,
-        client: OidcClient,
+        client: RelyingParty,
     ) -> None:
         """Activate the child with a runtime spec."""
         self.record = record
@@ -360,7 +370,7 @@ class OidcIdentityProvider(AuthProvider):
         )
 
     @callback
-    def async_client(self) -> OidcClient:
+    def async_client(self) -> RelyingParty:
         """Return the protocol client of the active identity provider."""
         if self._client is None:
             raise OidcError("The identity provider is dormant")
@@ -443,7 +453,7 @@ class _Attempt:
 
     redirect_uri: str
     generation: int
-    client: OidcClient
+    client: RelyingParty
     protocol: OpenIDConnect
 
 
@@ -489,21 +499,17 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             client=provider.async_client(),
             protocol=provider.spec.protocol,
         )
-        client = attempt.client
         state = self._auth_manager.login_flow.async_encode_external_state(self.flow_id)
         try:
-            metadata = await client.async_metadata()
+            url = await attempt.client.authorization_url(
+                redirect_uri=redirect_uri,
+                state=state,
+                nonce=self._nonce,
+                code_verifier=self._code_verifier,
+            )
         except OidcError as err:
             _LOGGER.error("Could not reach the identity provider: %s", err)
             return self.async_abort(reason="provider_unavailable")
-        url = client.async_authorize_url(
-            metadata,
-            redirect_uri=redirect_uri,
-            state=state,
-            nonce=self._nonce,
-            code_verifier=self._code_verifier,
-            scopes=list(attempt.protocol.scopes),
-        )
         return self.async_external_step(step_id="authorize", url=url)
 
     async def async_step_authorize(
@@ -532,13 +538,13 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         client = attempt.client
 
         try:
-            await client.async_verify_authorization_issuer(self._iss)
+            await client.verify_authorization_response_issuer(self._iss)
         except OidcError as err:
             _LOGGER.error("Refusing the authorization response: %s", err)
             return self.async_abort(reason="authorize_failed")
 
         try:
-            tokens = await client.async_exchange_code(
+            tokens = await client.exchange_code(
                 code=self._code,
                 redirect_uri=attempt.redirect_uri,
                 code_verifier=self._code_verifier,
@@ -548,21 +554,19 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(reason="token_request_failed")
 
         try:
-            if tokens.id_token is None:
-                _LOGGER.error("Identity provider did not return an ID token")
-                return self.async_abort(reason="missing_id_token")
+            # The library refuses a code response without an ID token.
+            if TYPE_CHECKING:
+                assert tokens.id_token is not None
             try:
-                claims = await client.async_verify_id_token(
+                claims = await client.verify_id_token(
                     tokens.id_token,
                     nonce=self._nonce,
                     access_token=tokens.access_token,
+                    expected_subject=None,
                 )
             except OidcError as err:
                 _LOGGER.error("Rejected the ID token: %s", err)
                 return self.async_abort(reason="invalid_id_token")
-            if not (subject := claims.get("sub")):
-                _LOGGER.error("ID token has no subject claim")
-                return self.async_abort(reason="missing_subject")
 
             async with provider.root.config_lock:
                 if not provider.async_is_current(attempt.generation):
@@ -574,7 +578,7 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
                     else None
                 )
                 credentials = await provider.async_get_or_create_credentials(
-                    {CONF_ISSUER: client.issuer, CONF_SUBJECT: str(subject)}
+                    {CONF_ISSUER: client.issuer, CONF_SUBJECT: claims["sub"]}
                     | ({CONF_ACCOUNT_NAME: account_name} if account_name else {})
                 )
                 if credentials.is_new and not self.context.get("link_user"):
@@ -583,4 +587,4 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         finally:
             # Nothing is kept that needs the identity provider again later.
             if tokens.refresh_token is not None:
-                await client.async_revoke_token(tokens.refresh_token)
+                await _async_revoke(client, tokens.refresh_token)

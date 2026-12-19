@@ -12,9 +12,10 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 ### One audited engine, configured by integrations
 
 - All protocol, account and session logic for signing in with an external identity provider lives in this package. Each identity provider is an integration that contributes configuration: a config flow and an `identity_provider.py` platform returning a data-only `IdentityProvider` spec.
-- The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the token request and client authentication helpers the engine shares from `homeassistant/helpers/oauth2.py`. Identity provider integrations are reviewed as configuration.
+- The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the [`aiooidc`](https://github.com/zweckj/aiooidc) library at its pinned version. Identity provider integrations are reviewed as configuration.
 - Adding an identity provider must not touch this package. One that needs a capability the spec cannot express is an engine change and needs a new audit.
 - The spec is a public API, so it changes additively.
+- The OpenID Connect protocol (discovery, token requests, key sets, ID token verification) is in `aiooidc`, a core dependency pinned to an exact version. Its README lists the rules it enforces, each with the test that proves it. A bump is an audit event: a pull request with only the bump.
 
 ### The spec is data
 
@@ -82,20 +83,11 @@ The bridge follows config entries of every domain with an `identity_provider` pl
 
 ### Transport, tokens and storage
 
-- Every endpoint must be HTTPS, including `revocation_endpoint` from discovery, which carries refresh tokens.
-- No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
-- Discovery documents, key sets and token responses are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response. The engine posts to the token endpoint itself for this, instead of through `helpers/oauth2.async_token_request`.
+- Every rule of the protocol comes from `aiooidc`: HTTPS endpoints, no redirects, capped responses, issuer binding, PKCE `S256`, the ID token checks and the key set refetch window. The engine never talks to an identity provider itself.
 - All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
 - The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
 - The discovery document is read from the issuer's well-known path, and its issuer must match the configured issuer exactly. A trailing slash is part of the identifier, so accepting either spelling would weaken issuer binding.
-- PKCE is always `S256`. A provider advertising challenge methods without it is refused rather than downgraded to `plain`.
-- Token responses must be labelled `Bearer`, compared case insensitively. A 200 without a bearer access token is a failure too, because some providers answer errors with 200.
-- ID token algorithms are an allowlist intersected with what the provider advertises; `none` and the HMAC family are never accepted.
-- A key is only used when the provider publishes it for verifying signatures, and a key that declares an algorithm is held to it.
-- `iss`, `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway. `at_hash` is verified when present; EdDSA is excluded because OIDC pins no hash for it.
-- Client authentication prefers `client_secret_basic` (the RFC 6749 default), falling back to `client_secret_post` only when advertised. Explicitly unsupported methods fail before the secret is sent.
-- An unknown key ID triggers one JWKS refetch per cooldown window, so a forged `kid` cannot hammer the provider. The window counts only these refetches, not regular fetches, so a key rotation right after a fetch still works.
 - The store uses `private=True` and atomic writes. It only holds the identity provider registry, never client secrets; those live in config entries. Unreadable records are discarded.
 
 ## How it works

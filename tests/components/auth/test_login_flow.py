@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient
+from aiooidc.rp import TokenResponse
 import pytest
 from pytest_homeassistant.common import CLIENT_ID, CLIENT_REDIRECT_URI
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
@@ -24,7 +25,6 @@ from yarl import URL
 from homeassistant.auth import AuthManagerFlowManager
 from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.oidc import OidcAuthProvider
-from homeassistant.auth.providers.oidc.client import TokenResponse
 from homeassistant.auth.providers.oidc.spec import IdentityProvider, OpenIDConnect
 from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
 from homeassistant.components.auth import indieauth, login_flow
@@ -1251,7 +1251,7 @@ async def test_oidc_complete_http_login(
     with (
         patch.object(
             oidc_client,
-            "async_exchange_code",
+            "exchange_code",
             return_value=TokenResponse(
                 access_token="idp-access-token",
                 id_token="id-token",
@@ -1260,7 +1260,7 @@ async def test_oidc_complete_http_login(
         ),
         patch.object(
             oidc_client,
-            "async_verify_id_token",
+            "verify_id_token",
             return_value={
                 "iss": _OIDC_ISSUER,
                 "sub": "user-1234",
@@ -1335,10 +1335,10 @@ async def test_concurrent_oidc_finish_posts_execute_once(
 
     oidc_client = provider.async_client()
     with (
-        patch.object(oidc_client, "async_exchange_code", side_effect=exchange_code),
+        patch.object(oidc_client, "exchange_code", side_effect=exchange_code),
         patch.object(
             oidc_client,
-            "async_verify_id_token",
+            "verify_id_token",
             return_value={
                 "iss": _OIDC_ISSUER,
                 "sub": "user-1234",
