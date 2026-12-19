@@ -1,0 +1,21 @@
+# serializer version: 1
+# name: test_get_identity_provider
+  dict({
+    'accounts': <AccountPolicy.LINK: 'link'>,
+    'allow_insecure_transport': False,
+    'client_id': 'client-id',
+    'client_secret': 'client-secret',
+    'protocol': dict({
+      'account_name_claim': 'preferred_username',
+      'admin_group': None,
+      'display_name_claim': 'name',
+      'issuer': 'https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0',
+      'scopes': tuple(
+        'openid',
+        'profile',
+      ),
+      'username_claim': 'preferred_username',
+    }),
+    'revalidate_interval': None,
+  })
+# ---

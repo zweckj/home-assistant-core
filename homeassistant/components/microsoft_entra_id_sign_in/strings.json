@@ -1,0 +1,71 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "[%key:common::config_flow::abort::already_configured_service%]",
+      "identity_providers_disabled": "Signing in with identity providers is turned off. Add `type: oidc` to `auth_providers` in your configuration to use it.",
+      "no_url_available": "Home Assistant has no URL that the identity provider could redirect back to. Set up an internal or external URL in the network settings first."
+    },
+    "error": {
+      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "invalid_config": "The identity provider configuration is not valid.",
+      "invalid_discovery": "The identity provider returned an invalid OpenID Connect configuration.",
+      "invalid_tenant_id": "Enter the directory (tenant) ID, a GUID such as `00000000-0000-0000-0000-000000000000`.",
+      "personal_accounts": "This is the tenant of personal Microsoft accounts, which anyone can create. Use Microsoft Account Sign-In for them.",
+      "unknown": "[%key:common::config_flow::error::unknown%]"
+    },
+    "step": {
+      "reconfigure": {
+        "data": {
+          "client_secret": "[%key:component::microsoft_entra_id_sign_in::config::step::user::data::client_secret%]"
+        },
+        "data_description": {
+          "client_secret": "Enter a new client secret from the existing app registration."
+        },
+        "description": "Update the client secret for tenant `{tenant_id}` and application `{client_id}`. The application cannot be changed without re-linking accounts, because Entra ID account IDs are pairwise per application.\n\nThe redirect URIs registered with the identity provider must include:\n\n{redirect_uris}"
+      },
+      "user": {
+        "data": {
+          "client_id": "Client ID",
+          "client_secret": "Client secret",
+          "tenant_id": "Directory (tenant) ID"
+        },
+        "data_description": {
+          "client_id": "The application (client) ID of a Web platform app registration in the Microsoft Entra admin center at {portal_url}.",
+          "client_secret": "The client secret from the app registration.",
+          "tenant_id": "The directory (tenant) ID of your organization, shown on the app registration's overview page. Only accounts of this organization can sign in."
+        },
+        "description": "Register these redirect URIs in the Web platform app registration:\n\n{redirect_uris}"
+      }
+    }
+  },
+  "options": {
+    "error": {
+      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "invalid_config": "[%key:component::microsoft_entra_id_sign_in::config::error::invalid_config%]",
+      "invalid_discovery": "[%key:component::microsoft_entra_id_sign_in::config::error::invalid_discovery%]",
+      "unknown": "[%key:common::config_flow::error::unknown%]"
+    },
+    "step": {
+      "init": {
+        "data": {
+          "accounts": "Account handling",
+          "admin_group": "Administrator group object ID",
+          "revalidate_interval": "Revalidation interval"
+        },
+        "data_description": {
+          "accounts": "Choose whether Microsoft accounts only link to existing Home Assistant users, or whether Home Assistant users are created for everyone in this tenant. Provisioned users are never owners, and administrators are granted only through the admin group.",
+          "admin_group": "Optional Entra group object ID from the `groups` claim. Provisioned users in this group become Home Assistant administrators.",
+          "revalidate_interval": "How often to revalidate provisioned users, in minutes."
+        }
+      }
+    }
+  },
+  "selector": {
+    "accounts": {
+      "options": {
+        "link": "Link Microsoft accounts to existing Home Assistant users",
+        "provision": "Create Home Assistant users for Microsoft accounts in this tenant"
+      }
+    }
+  }
+}
