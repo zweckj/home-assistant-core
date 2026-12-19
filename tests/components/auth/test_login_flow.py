@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from aiohttp import ClientResponse, ClientWebSocketResponse, WSMsgType, web
 from aiohttp.test_utils import TestClient
+from aiooidc.rp import OidcTransientError, TokenResponse
 import pytest
 from pytest_homeassistant.common import (
     CLIENT_ID,
@@ -30,7 +31,6 @@ from yarl import URL
 from homeassistant.auth import AuthManagerFlowManager
 from homeassistant.auth.models import Credentials
 from homeassistant.auth.providers.oidc import OidcAuthProvider
-from homeassistant.auth.providers.oidc.client import OidcTransientError, TokenResponse
 from homeassistant.auth.providers.oidc.spec import (
     AccountPolicy,
     IdentityProvider,

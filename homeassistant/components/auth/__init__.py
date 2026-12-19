@@ -139,6 +139,7 @@ from typing import Any, Literal, Protocol, cast
 import uuid
 
 from aiohttp import web
+from aiooidc.rp import ClientAuthMethod, OidcError
 from multidict import MultiDictProxy
 import probatio
 
@@ -168,8 +169,6 @@ from homeassistant.auth.providers.oidc.client import (
     IdentityClient,
     OAuth2IdentityClient,
     OidcClient,
-    OidcError,
-    OidcIdTokenError,
     async_bearer_get,
 )
 from homeassistant.components import websocket_api
@@ -221,6 +220,7 @@ __all__ = [
     "DOMAIN",
     "AccountOptions",
     "AccountPolicy",
+    "ClientAuthMethod",
     "IdentityClient",
     "IdentityProvider",
     "IdentityProviderConfigFlow",
@@ -230,7 +230,6 @@ __all__ = [
     "OAuth2IdentityClient",
     "OidcClient",
     "OidcError",
-    "OidcIdTokenError",
     "OpenIDConnect",
     "ProtocolSpec",
     "ProviderMetadata",
