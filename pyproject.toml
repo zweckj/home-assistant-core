@@ -32,6 +32,8 @@ dependencies = [
   "aiohttp_cors==0.8.1",
   "aiohttp-fast-zlib==0.3.0",
   "aiohttp-asyncmdnsresolver==0.2.0",
+  # The identity provider auth provider is enabled by default
+  "aiooidc==0.0.1a1",
   "aiozoneinfo==0.2.3",
   "annotatedyaml==1.0.2",
   "astral==2.2",

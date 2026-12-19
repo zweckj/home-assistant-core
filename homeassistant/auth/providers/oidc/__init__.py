@@ -11,12 +11,20 @@ import time
 from typing import TYPE_CHECKING, Any, cast, override
 from weakref import WeakValueDictionary
 
+from aiooidc.rp import (
+    OidcError,
+    OidcInvalidGrantError,
+    OidcSubjectChangedError,
+    OidcTransientError,
+    ProviderMetadata,
+    TokenResponse,
+    generate_code_verifier,
+)
 import probatio
 
 from homeassistant.const import CONF_ID
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
-from homeassistant.helpers.oauth2 import generate_code_verifier
 
 from ... import InvalidAuthError, LastLoginMethodError
 from ...const import GROUP_ID_ADMIN, GROUP_ID_USER
@@ -33,13 +41,7 @@ from .. import AUTH_PROVIDER_SCHEMA, AUTH_PROVIDERS, AuthProvider, LoginFlow
 from .client import (
     IdentityClient,
     OidcClient,
-    OidcError,
-    OidcInvalidGrantError,
     OidcSignInError,
-    OidcSubjectChangedError,
-    OidcTransientError,
-    ProviderMetadata,
-    TokenResponse,
     async_discover,
     claim_as_str,
 )
