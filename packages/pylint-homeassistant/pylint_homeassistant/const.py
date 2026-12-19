@@ -93,6 +93,7 @@ class Module(StrEnum):
     DEVICE_TRIGGER = "device_trigger"
     DIAGNOSTICS = "diagnostics"
     ENTITY = "entity"
+    IDENTITY_PROVIDER = "identity_provider"
     REPAIRS = "repairs"
 
 
