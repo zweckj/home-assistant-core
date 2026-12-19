@@ -5,27 +5,45 @@ schemas and points `identity_provider` at the spec builder of its
 `identity_provider.py` platform. The base owns every step: it aborts when
 the engine is off or no URL is available, shows the redirect URIs to
 register, validates the spec through the engine, maps validation reasons to
-form errors and never shows a stored client secret again. Brand specific
-behaviour is limited to resolving the user step input.
+form errors, never shows a stored client secret again and runs the options
+flow. Brand specific behaviour is limited to resolving the user step input.
 """
 
 from abc import ABCMeta, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from logging import getLogger
 from typing import Any, override
 
 import probatio
 
+from homeassistant import data_entry_flow
 from homeassistant.auth.providers.oidc import (
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderError,
     async_validate_identity_provider,
 )
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.auth.providers.oidc.const import (
+    MAX_REVALIDATE_INTERVAL,
+    MIN_REVALIDATE_INTERVAL,
+)
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -45,6 +63,59 @@ CLIENT_ID_SELECTOR = TextSelector(TextSelectorConfig(autocomplete="off"))
 CLIENT_SECRET_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.PASSWORD)
 )
+
+CONF_ACCOUNTS = "accounts"
+CONF_ADMIN_GROUP = "admin_group"
+CONF_REVALIDATE_INTERVAL = "revalidate_interval"
+DEFAULT_REVALIDATE_INTERVAL = 1440
+
+# Options of an integration that can provision users; in minutes, as the form asks.
+ACCOUNT_OPTIONS: Mapping[Any, Any] = {
+    probatio.Required(CONF_ACCOUNTS, default=AccountPolicy.LINK.value): SelectSelector(
+        SelectSelectorConfig(
+            options=[policy.value for policy in AccountPolicy],
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key=CONF_ACCOUNTS,
+        )
+    ),
+    probatio.Optional(CONF_ADMIN_GROUP): TextSelector(),
+    probatio.Required(
+        CONF_REVALIDATE_INTERVAL, default=DEFAULT_REVALIDATE_INTERVAL
+    ): probatio.All(
+        NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_REVALIDATE_INTERVAL // 60,
+                max=MAX_REVALIDATE_INTERVAL // 60,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement="min",
+            )
+        ),
+        probatio.Coerce(int),
+    ),
+}
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class AccountOptions:
+    """The spec fields that ACCOUNT_OPTIONS set."""
+
+    accounts: AccountPolicy
+    admin_group: str | None = None
+    revalidate_interval: timedelta | None = None
+
+
+def account_options(options: Mapping[str, Any]) -> AccountOptions:
+    """Return the spec fields for ACCOUNT_OPTIONS; linking takes neither of the others."""
+    accounts = AccountPolicy(options.get(CONF_ACCOUNTS, AccountPolicy.LINK))
+    if accounts is not AccountPolicy.PROVISION:
+        return AccountOptions(accounts=accounts)
+    return AccountOptions(
+        accounts=accounts,
+        admin_group=options.get(CONF_ADMIN_GROUP) or None,
+        revalidate_interval=timedelta(
+            minutes=options.get(CONF_REVALIDATE_INTERVAL, DEFAULT_REVALIDATE_INTERVAL)
+        ),
+    )
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -117,6 +188,8 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
     )
     # The reconfigure form always asks for the client secret again.
     RECONFIGURE_SCHEMA: probatio.Schema | None = None
+    # Options form; without one the entry has no options flow.
+    OPTIONS_SCHEMA: probatio.Schema | None = None
     # Description placeholders of the user step besides `redirect_uris`.
     USER_PLACEHOLDERS: Mapping[str, str] = {}
     # Entry data keys shown as description placeholders of the reconfigure step.
@@ -150,6 +223,22 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
         IdentityProviderError from discovery through to show its reason.
         """
         return IdentityProviderSetup(title=self.TITLE, data=user_input)
+
+    @classmethod
+    @callback
+    @override
+    def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
+        """Return whether the entry has an options flow."""
+        return cls.OPTIONS_SCHEMA is not None
+
+    @classmethod
+    @callback
+    @override
+    def async_get_options_flow(cls, config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow."""
+        if cls.OPTIONS_SCHEMA is None:
+            raise data_entry_flow.UnknownHandler
+        return IdentityProviderOptionsFlow(cls.OPTIONS_SCHEMA, cls)
 
     @classmethod
     async def async_validate(
@@ -243,4 +332,35 @@ class IdentityProviderConfigFlow(ConfigFlow, metaclass=ABCMeta):
                     async_get_redirect_uris(self.hass)
                 ),
             },
+        )
+
+
+class IdentityProviderOptionsFlow(OptionsFlow):
+    """Options flow validating the spec built from the new options."""
+
+    def __init__(
+        self, schema: probatio.Schema, flow: type[IdentityProviderConfigFlow]
+    ) -> None:
+        """Initialize the options flow."""
+        self._schema = schema
+        self._flow = flow
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the options step."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors = await self._flow.async_validate(
+                self.hass, self.config_entry.data, user_input
+            )
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                self._schema, user_input or self.config_entry.options
+            ),
+            errors=errors,
         )

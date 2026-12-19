@@ -139,6 +139,7 @@ from typing import Any, Literal, Protocol, cast
 import uuid
 
 from aiohttp import web
+from aiooidc.rp import ClientAuthMethod, OidcError
 from multidict import MultiDictProxy
 import probatio
 
@@ -155,12 +156,20 @@ from homeassistant.auth.providers import (
     StepUpAttemptsExceededError,
 )
 from homeassistant.auth.providers.oidc import (
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderError,
     OpenIDConnect,
+    ProtocolSpec,
     ProviderMetadata,
     async_discover_identity_provider,
     async_validate_identity_provider,
+)
+from homeassistant.auth.providers.oidc.client import (
+    IdentityClient,
+    OAuth2IdentityClient,
+    OidcClient,
+    async_bearer_get,
 )
 from homeassistant.components import websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
@@ -179,11 +188,17 @@ from homeassistant.util.hass_dict import HassKey
 
 from . import indieauth, login_flow, mfa_setup_flow
 from .identity_provider_flow import (
+    ACCOUNT_OPTIONS,
     CLIENT_ID_SELECTOR,
     CLIENT_SECRET_SELECTOR,
+    CONF_ACCOUNTS,
+    CONF_ADMIN_GROUP,
+    CONF_REVALIDATE_INTERVAL,
+    AccountOptions,
     IdentityProviderConfigFlow,
     IdentityProviderFlowError,
     IdentityProviderSetup,
+    account_options,
 )
 from .identity_providers import (
     async_get_redirect_uris,
@@ -196,16 +211,30 @@ _LOGGER = getLogger(__name__)
 DOMAIN = "auth"
 
 __all__ = [
+    "ACCOUNT_OPTIONS",
     "CLIENT_ID_SELECTOR",
     "CLIENT_SECRET_SELECTOR",
+    "CONF_ACCOUNTS",
+    "CONF_ADMIN_GROUP",
+    "CONF_REVALIDATE_INTERVAL",
     "DOMAIN",
+    "AccountOptions",
+    "AccountPolicy",
+    "ClientAuthMethod",
+    "IdentityClient",
     "IdentityProvider",
     "IdentityProviderConfigFlow",
     "IdentityProviderError",
     "IdentityProviderFlowError",
     "IdentityProviderSetup",
+    "OAuth2IdentityClient",
+    "OidcClient",
+    "OidcError",
     "OpenIDConnect",
+    "ProtocolSpec",
     "ProviderMetadata",
+    "account_options",
+    "async_bearer_get",
     "async_discover_identity_provider",
     "async_get_redirect_uris",
     "async_identity_providers_enabled",

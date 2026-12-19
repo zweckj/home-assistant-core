@@ -1,7 +1,8 @@
 """Storage for the OpenID Connect auth provider engine."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import logging
+import time
 from typing import Any
 
 import probatio
@@ -9,7 +10,8 @@ import probatio
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 
-from .const import STORAGE_KEY, STORAGE_VERSION
+from .const import REVALIDATE_REFRESH_RATIO, STORAGE_KEY, STORAGE_VERSION
+from .spec import AccountPolicy
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,27 +24,66 @@ class IdentityProviderRecord:
 
     idp_id: str
     domain: str
+    accounts: AccountPolicy
     trust_key: str
 
 
+@dataclass(kw_only=True, slots=True)
+class OidcSession:
+    """The identity provider session backing a Home Assistant credential."""
+
+    credential_id: str
+    idp_id: str
+    subject: str
+    revalidate_after: float = 0.0
+    refresh_after: float = 0.0
+    refresh_token: str | None = None
+    is_admin: bool = False
+
+    def mark_validated(self, revalidate_interval: float) -> None:
+        """Push the deadlines out after the identity provider confirmed us."""
+        now = time.time()
+        self.revalidate_after = now + revalidate_interval
+        self.refresh_after = now + revalidate_interval * REVALIDATE_REFRESH_RATIO
+
+
+_OPTIONAL_STR = probatio.Any(str, None)
+_TIMESTAMP = probatio.Any(int, float)
+
 # Keys written by a newer version are dropped rather than rejected.
 _STORAGE_SCHEMA = probatio.Schema(
-    {probatio.Optional("records", default={}): dict},
+    {
+        probatio.Optional("records", default={}): dict,
+        probatio.Optional("sessions", default={}): dict,
+    },
     extra=probatio.REMOVE_EXTRA,
 )
 
-# Records are stored by identity provider ID.
+# Records are stored by identity provider ID, sessions by credential ID.
 _RECORD_SCHEMA = probatio.Schema(
     {
         probatio.Required("domain"): str,
+        probatio.Required("accounts"): probatio.Coerce(AccountPolicy),
         probatio.Required("trust_key"): str,
+    },
+    extra=probatio.REMOVE_EXTRA,
+)
+
+_SESSION_SCHEMA = probatio.Schema(
+    {
+        probatio.Required("idp_id"): str,
+        probatio.Required("subject"): str,
+        probatio.Optional("revalidate_after"): _TIMESTAMP,
+        probatio.Optional("refresh_after"): _TIMESTAMP,
+        probatio.Optional("refresh_token"): _OPTIONAL_STR,
+        probatio.Optional("is_admin"): bool,
     },
     extra=probatio.REMOVE_EXTRA,
 )
 
 
 class OidcStore:
-    """Persist identity provider registry records."""
+    """Persist identity provider registry records and sessions."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize the store."""
@@ -50,6 +91,7 @@ class OidcStore:
             hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True
         )
         self.records: dict[str, IdentityProviderRecord] = {}
+        self.sessions: dict[str, OidcSession] = {}
 
     async def async_load(self) -> None:
         """Load the stored data."""
@@ -73,6 +115,21 @@ class OidcStore:
                 continue
             self.records[idp_id] = record
 
+        for credential_id, raw_session in data["sessions"].items():
+            try:
+                session = OidcSession(
+                    credential_id=credential_id, **_SESSION_SCHEMA(raw_session)
+                )
+            except probatio.Invalid:
+                _LOGGER.exception("Discarding unreadable OIDC session")
+                continue
+            if session.idp_id not in self.records:
+                _LOGGER.error(
+                    "Discarding an OIDC session of an unregistered identity provider"
+                )
+                continue
+            self.sessions[credential_id] = session
+
     @callback
     def _data_to_save(self) -> dict[str, Any]:
         """Return the data to store."""
@@ -80,12 +137,19 @@ class OidcStore:
             "records": {
                 idp_id: {
                     "domain": record.domain,
-                    # Read once provisioning exists, which keeps link-only records.
-                    "accounts": "link",
+                    "accounts": record.accounts.value,
                     "trust_key": record.trust_key,
                 }
                 for idp_id, record in self.records.items()
-            }
+            },
+            "sessions": {
+                credential_id: {
+                    key: value
+                    for key, value in asdict(session).items()
+                    if key != "credential_id"
+                }
+                for credential_id, session in self.sessions.items()
+            },
         }
 
     @callback
@@ -101,6 +165,19 @@ class OidcStore:
 
     @callback
     def async_remove_record(self, idp_id: str) -> None:
-        """Drop an identity provider registry record."""
+        """Drop an identity provider registry record; its sessions ended before."""
         if self.records.pop(idp_id, None) is not None:
             self.async_schedule_save()
+
+    @callback
+    def async_set_session(self, session: OidcSession) -> None:
+        """Store an identity provider session."""
+        self.sessions[session.credential_id] = session
+        self.async_schedule_save()
+
+    @callback
+    def async_remove_session(self, credential_id: str) -> OidcSession | None:
+        """Drop an identity provider session."""
+        if (session := self.sessions.pop(credential_id, None)) is not None:
+            self.async_schedule_save()
+        return session
