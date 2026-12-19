@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import override
 
 from homeassistant.components.auth import (
+    ClientAuthMethod,
     IdentityProvider,
     OAuth2IdentityClient,
     OidcError,
@@ -39,7 +40,6 @@ class GitHubClient(OAuth2IdentityClient):
             PROFILE_URL,
             access_token,
             endpoint="profile",
-            fetching="the profile",
             headers=_HEADERS,
         )
         if not isinstance(body, dict):
@@ -72,5 +72,5 @@ class GitHubOAuth2(ProtocolSpec):
             token_url=TOKEN_URL,
             client_id=spec.client_id,
             client_secret=spec.client_secret,
-            token_auth_method="client_secret_post",
+            token_auth_method=ClientAuthMethod.CLIENT_SECRET_POST,
         )

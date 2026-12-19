@@ -16,8 +16,10 @@ from homeassistant.core import HomeAssistant
 
 
 @pytest.fixture
-def client(hass: HomeAssistant) -> GitHubClient:
-    """Return a GitHub client."""
+async def client(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> GitHubClient:
+    """Return a GitHub client, built after the mock as it keeps its session."""
     client = GitHubOAuth2().create_client(
         hass, IdentityProvider(client_id="client-id", protocol=GitHubOAuth2())
     )

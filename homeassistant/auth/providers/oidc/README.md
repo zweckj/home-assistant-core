@@ -12,17 +12,18 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 ### One audited engine, configured by integrations
 
 - All protocol, account and session logic for signing in with an external identity provider lives in this package. Each identity provider is an integration that contributes configuration: a config flow and an `identity_provider.py` platform returning a data-only `IdentityProvider` spec, plus a small protocol client when its identity provider bends the rules.
-- The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the token request and client authentication helpers the engine shares from `homeassistant/helpers/oauth2.py`. Identity provider integrations are reviewed as configuration, and their protocol client, if any, as security code.
+- The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the [`aiooidc`](https://github.com/zweckj/aiooidc) library at its pinned version. Identity provider integrations are reviewed as configuration, and their protocol client, if any, as security code.
 - Adding an identity provider must not touch this package. One that needs a capability the spec cannot express, such as `private_key_jwt` or `response_mode=form_post`, is an engine change and needs a new audit.
 - The spec is a public API because custom integrations can use it, so it changes additively.
+- The OpenID Connect and OAuth2 protocol (discovery, token requests, key sets, ID token verification, userinfo, revocation) is in `aiooidc`, a core dependency pinned to an exact version. Its README lists the rules it enforces, each with the test that proves it. A bump is an audit event: a pull request with only the bump.
 
 ### The spec is data, and integration code in the auth path is limited to protocol hooks
 
 - `IdentityProvider`, `OpenIDConnect`, `AccountPolicy` and the claim rules are frozen, slotted dataclasses and enums without callables, imported from `homeassistant.components.auth`.
 - `OpenIDConnect` covers providers that follow the standard. A built-in integration whose identity provider does not brings a `ProtocolSpec` subclass, still a frozen dataclass, whose `create_client` returns its client:
-  - an `OidcClient` subclass overriding `verify_issuer_claim`, for an issuer spelled more than one way. It runs after the engine verified the signature, audience, expiry, `azp`, nonce and `at_hash`;
+  - an `OpenIDConnect` subclass setting `issuer_aliases`, for an issuer spelled more than one way. They are code, not configuration, so they are not part of the trust key, and `aiooidc` accepts them in the `iss` of the ID token and of the authorization response only, never for the discovery document;
   - an `OAuth2IdentityClient` subclass implementing `async_fetch_identity`, for an identity provider without OpenID Connect.
-  Every client implements `IdentityClient`: the authorization URL, the code exchange, the identity that signed in and revocation, so the login flow has one path for every protocol. PKCE, state, transport rules, token requests, credentials and sessions stay in the engine. The protocol type is part of the trust key.
+  Every client implements `IdentityClient`: the authorization URL, the code exchange, the identity that signed in and revocation, so the login flow has one path for every protocol. State, credentials and sessions stay in the engine; PKCE, the transport rules and the token requests are in `aiooidc`. The protocol type is part of the trust key.
 - The bridge refuses any protocol but `OpenIDConnect` from a custom integration, so only reviewed code runs while signing in.
 - `get_identity_provider(data, options)` is synchronous and receives the config entry data and options only, never `hass`, which makes I/O an obvious violation. The bridge calls it when an entry loads or changes, never while signing in, linking, validating tokens or revalidating sessions.
 - `validate_identity_provider` checks exact types, so a `str` subclass or an `int` passed as a `bool` is refused, and returns a copy with read-only mappings. It enforces:
@@ -137,22 +138,14 @@ Ending the sessions of an identity provider removes every Home Assistant refresh
 
 ### Transport, tokens and storage
 
-- Every endpoint must be HTTPS, including `userinfo_endpoint` and `revocation_endpoint` from discovery, which carry bearer and refresh tokens.
-- No outbound request follows redirects: a redirect defeats the HTTPS check, and a 307 or 308 from the token endpoint would replay the client secret.
-- Discovery documents, key sets and token responses are read up to 256 KiB, so an identity provider can't make Home Assistant buffer an endless response. The engine posts to the token endpoint itself for this, instead of through `helpers/oauth2.async_token_request`.
+- Every rule of the protocol comes from `aiooidc`: HTTPS endpoints, including `userinfo_endpoint` and `revocation_endpoint`, no redirects, capped responses, issuer binding, PKCE `S256`, the token response and ID token checks, client authentication and the key set refetch window. Neither the engine nor an integration talks to an identity provider any other way.
 - All identity providers share one redirect URI, so the authorization response's `iss` parameter (RFC 9207) has to name the issuer the flow started with; a provider that announces the parameter has to send it. Without the check a malicious provider could have the code of another one sent to it.
 - The cookie binding the login to its browser is a `__Host-` cookie over HTTPS, so a sibling domain can't plant one for a flow of its own.
 - The browser flow itself must be HTTPS unless the request arrived over the internal URL, since the tokens it carries are as exposed as the ones on the back channel.
 - A spec can waive all three HTTPS rules with `allow_insecure_transport`, for an identity provider on a trusted network that cannot be given a certificate; integrations should offer it in advanced mode only. It only relaxes the scheme: endpoints still need a host and may not carry credentials or a fragment. It is part of the trust key, so toggling it ends that identity provider's sessions.
 - The discovery document is read from the issuer's well-known path. A protocol whose identity provider publishes it elsewhere passes `discovery_url` to its `OidcClient`.
 - The discovery document's issuer must match the configured issuer exactly. A trailing slash is part of the identifier, so accepting either spelling would weaken issuer binding.
-- PKCE is always `S256`. A provider advertising challenge methods without it is refused rather than downgraded to `plain`.
-- Token responses must be labelled `Bearer`, compared case insensitively, because the access token is sent to userinfo as a bearer. A 200 without a bearer access token is a failure too, because some providers answer errors with 200. A 429 is retried like a 5xx. Only `invalid_grant`, or a 4xx without an OAuth error code, counts as a rejected grant; another error code such as `invalid_client` is a configuration problem, so sessions keep their hard deadline instead of all ending, and identity provider admins are not demoted, when a client secret expires.
-- ID token algorithms are an allowlist intersected with what the provider advertises; `none` and the HMAC family are never accepted.
-- A key is only used when the provider publishes it for verifying signatures, and a key that declares an algorithm is held to it.
-- `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway. `at_hash` is verified when present; EdDSA is excluded because OIDC pins no hash for it.
-- OpenID Connect client authentication prefers `client_secret_basic` (the RFC 6749 default), falling back to `client_secret_post` only when advertised. Explicitly unsupported methods fail before the secret is sent.
-- An unknown key ID triggers one JWKS refetch per cooldown window, so a forged `kid` cannot hammer the provider. The window counts only these refetches, not regular fetches, so a key rotation right after a fetch still works.
+- Only `invalid_grant`, or a 4xx without an OAuth error code, counts as a rejected grant; another error code such as `invalid_client` is a configuration problem, so sessions keep their hard deadline instead of all ending, and identity provider admins are not demoted, when a client secret expires.
 - The store uses `private=True` and atomic writes. It holds the identity provider registry and the sessions with their external refresh tokens, but never client secrets; those live in config entries.
 - Stored records and sessions are validated during eager initialization. Unreadable entries are discarded, and sessions without a registered identity provider or without a credential of the same subject are pruned before revalidation starts.
 

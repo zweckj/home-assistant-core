@@ -67,7 +67,8 @@ class OpenIDConnect(ProtocolSpec):
     """OpenID Connect protocol settings."""
 
     protocol_name = "openid_connect"
-    client_class: ClassVar[type[OidcClient]] = OidcClient
+    # Other spellings of the issuer a provider puts in iss, set in code only.
+    issuer_aliases: ClassVar[tuple[str, ...]] = ()
 
     issuer: str
     scopes: tuple[str, ...] = DEFAULT_SCOPES
@@ -93,12 +94,13 @@ class OpenIDConnect(ProtocolSpec):
     @override
     def create_client(self, hass: HomeAssistant, spec: IdentityProvider) -> OidcClient:
         """Return the client that signs users in."""
-        return self.client_class(
+        return OidcClient(
             hass,
             issuer=self.issuer,
             client_id=spec.client_id,
             client_secret=spec.client_secret,
             scopes=self.scopes,
+            issuer_aliases=self.issuer_aliases,
             account_name_claim=self.account_name_claim,
             allow_insecure_transport=spec.allow_insecure_transport,
         )

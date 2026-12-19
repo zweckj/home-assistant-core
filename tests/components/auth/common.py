@@ -160,7 +160,6 @@ class ProfileClient(OAuth2IdentityClient):
             PROFILE_URL,
             access_token,
             endpoint="profile",
-            fetching="the profile",
             headers={"X-Api-Version": "1"},
         )
         return str(body["id"]), body.get("login")

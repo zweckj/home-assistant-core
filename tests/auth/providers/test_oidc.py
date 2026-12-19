@@ -7,16 +7,17 @@ from dataclasses import dataclass
 from datetime import timedelta
 import hashlib
 from ipaddress import ip_address
-import json
 import time
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
-from aiohttp import ClientError
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from aiooidc.rp import (
+    OidcError,
+    OidcIdTokenError,
+    OidcInvalidGrantError,
+    OidcTransientError,
+)
 from freezegun.api import FrozenDateTimeFactory
-import jwt
-from jwt.algorithms import ECAlgorithm
 import pytest
 from pytest_homeassistant.common import async_fire_time_changed
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
@@ -30,22 +31,13 @@ from homeassistant.auth.providers import insecure_example, oidc as oidc_auth
 from homeassistant.auth.providers.oidc.client import (
     Identity,
     OidcClient,
-    OidcDiscoveryError,
-    OidcError,
-    OidcIdTokenError,
-    OidcInvalidGrantError,
     OidcSignInError,
-    OidcSubjectChangedError,
-    OidcTokenError,
-    OidcTransientError,
 )
 from homeassistant.auth.providers.oidc.const import (
     DEFAULT_DISPLAY_NAME_CLAIM,
     DEFAULT_REVALIDATE_INTERVAL,
     DEFAULT_SCOPES,
     DEFAULT_USERNAME_CLAIM,
-    JWKS_REFETCH_COOLDOWN,
-    MAX_RESPONSE_BYTES,
     MIN_REVALIDATE_INTERVAL,
     PROVIDER_TYPE,
     REVALIDATE_CHECK_INTERVAL,
@@ -70,7 +62,6 @@ from homeassistant.data_entry_flow import FlowResultType, UnknownHandler
 from homeassistant.util import dt as dt_util
 
 from tests.components.auth.common import (
-    KEY_ID,
     PROFILE_ISSUER,
     PROFILE_TOKEN_URL,
     PROFILE_URL,
@@ -79,7 +70,6 @@ from tests.components.auth.common import (
     discovery_document,
     jwk,
     make_id_token,
-    signing_key,
 )
 
 ISSUER = "https://idp.example.com"
@@ -175,16 +165,15 @@ def mock_idp(aioclient_mock: AiohttpClientMocker) -> AiohttpClientMocker:
 
 
 @pytest.fixture
-def client(hass: HomeAssistant, mock_idp: AiohttpClientMocker) -> OidcClient:
-    """Return a client for the mocked identity provider."""
-    return OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-
-@pytest.fixture
 async def manager(
-    hass: HomeAssistant, hass_storage: dict[str, Any]
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    aioclient_mock: AiohttpClientMocker,
 ) -> auth.AuthManager:
-    """Return an auth manager with the OIDC provider enabled."""
+    """Return an auth manager with the OIDC provider enabled.
+
+    Clients keep the session they are built with, so the mock comes first.
+    """
     manager = await auth.auth_manager_from_config(hass, [{"type": PROVIDER_TYPE}], [])
     # The provider signs users out through hass.auth, so it has to be the same
     # manager that owns its store.
@@ -208,737 +197,10 @@ async def provider(manager: auth.AuthManager) -> OidcProvider:
     return OidcProvider(root, child)
 
 
-async def test_discovery_rejects_issuer_mismatch(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a discovery document served for another issuer is refused."""
-    aioclient_mock.get(
-        DISCOVERY_URL,
-        json=discovery_document(ISSUER, issuer="https://evil.example.com"),
-    )
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="does not match"):
-        await client.async_metadata()
-
-
-async def test_discovery_rejects_trailing_slash_issuer_mismatch(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test issuer identifiers are compared exactly as OIDC requires."""
-    aioclient_mock.get(
-        DISCOVERY_URL, json=discovery_document(ISSUER, issuer=f"{ISSUER}/")
-    )
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="does not match"):
-        await client.async_metadata()
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("authorization_endpoint", "http://idp.example.com/authorize"),
-        ("token_endpoint", "http://idp.example.com/token"),
-        ("jwks_uri", "http://idp.example.com/jwks"),
-        ("userinfo_endpoint", "http://idp.example.com/userinfo"),
-        ("revocation_endpoint", "http://idp.example.com/revoke"),
-    ],
-)
-async def test_discovery_requires_https(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    field: str,
-    value: str,
-) -> None:
-    """Test plain http endpoints are refused."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="https"):
-        await client.async_metadata()
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "authorization_endpoint",
-        "token_endpoint",
-        "jwks_uri",
-        "userinfo_endpoint",
-        "revocation_endpoint",
-    ],
-)
-async def test_discovery_allows_http_when_insecure_transport_is_allowed(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, field: str
-) -> None:
-    """Test an administrator can let the provider use plain http endpoints."""
-    value = f"http://idp.example.com/{field}"
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
-    client = OidcClient(
-        hass, issuer=ISSUER, client_id=CLIENT_ID, allow_insecure_transport=True
-    )
-
-    metadata = await client.async_metadata()
-
-    assert getattr(metadata, field) == value
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("token_endpoint", "http://user:password@idp.example.com/token"),
-        ("jwks_uri", "http://idp.example.com/jwks#keys"),
-        ("authorization_endpoint", "ftp://idp.example.com/authorize"),
-    ],
-    ids=["embedded-credentials", "fragment", "other-scheme"],
-)
-async def test_insecure_transport_keeps_the_other_endpoint_rules(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    field: str,
-    value: str,
-) -> None:
-    """Test allowing http does not let through anything else."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
-    client = OidcClient(
-        hass, issuer=ISSUER, client_id=CLIENT_ID, allow_insecure_transport=True
-    )
-
-    with pytest.raises(OidcDiscoveryError):
-        await client.async_metadata()
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("token_endpoint", "https://user:password@idp.example.com/token"),
-        ("jwks_uri", "https://idp.example.com/jwks#keys"),
-    ],
-    ids=["embedded-credentials", "fragment"],
-)
-async def test_discovery_rejects_ambiguous_endpoints(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    field: str,
-    value: str,
-) -> None:
-    """Test endpoints cannot carry credentials or a client-side fragment."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **{field: value}))
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="https"):
-        await client.async_metadata()
-
-
-async def test_discovery_requires_endpoints(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test an incomplete discovery document is refused."""
-    document = discovery_document(ISSUER)
-    del document["token_endpoint"]
-    aioclient_mock.get(DISCOVERY_URL, json=document)
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="token_endpoint"):
-        await client.async_metadata()
-
-
-async def test_discovery_allows_an_issuer_with_a_trailing_slash(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test providers that end their issuer in a slash are usable."""
-    issuer = f"{ISSUER}/"
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, issuer=issuer))
-    client = OidcClient(hass, issuer=issuer, client_id=CLIENT_ID)
-
-    metadata = await client.async_metadata()
-
-    assert metadata.issuer == issuer
-
-
-async def test_discovery_requires_s256_pkce_when_advertised(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a provider that only offers plain PKCE is refused."""
-    aioclient_mock.get(
-        DISCOVERY_URL,
-        json=discovery_document(ISSUER, code_challenge_methods_supported=["plain"]),
-    )
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="S256"):
-        await client.async_metadata()
-
-
-async def test_discovery_rejects_malformed_string_arrays(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test malformed discovery arrays are not silently treated as absent."""
-    aioclient_mock.get(
-        DISCOVERY_URL,
-        json=discovery_document(
-            ISSUER, token_endpoint_auth_methods_supported=["client_secret_basic", 1]
-        ),
-    )
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="auth_methods"):
-        await client.async_metadata()
-
-
-async def test_token_response_must_be_a_bearer_token(
-    client: OidcClient, mock_idp: AiohttpClientMocker
-) -> None:
-    """Test a token the provider does not call a bearer is refused."""
-    mock_idp.post(TOKEN_URL, json={"access_token": "at", "token_type": "mac"})
-
-    with pytest.raises(OidcTokenError, match="token_type"):
-        await client.async_refresh_token("refresh")
-
-
-@pytest.mark.parametrize("field", ["id_token", "refresh_token"])
-async def test_token_response_rejects_non_string_tokens(
-    client: OidcClient,
-    mock_idp: AiohttpClientMocker,
-    field: str,
-) -> None:
-    """Test every token in a successful response has the required type."""
-    mock_idp.post(
-        TOKEN_URL,
-        json={"access_token": "at", "token_type": "Bearer", field: ["token"]},
-    )
-
-    with pytest.raises(OidcTokenError, match=field):
-        await client.async_refresh_token("refresh")
-
-
-async def test_discovery_does_not_follow_redirects(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a redirect cannot move discovery off the URL that was checked."""
-    aioclient_mock.get(
-        DISCOVERY_URL, status=302, headers={"Location": "http://evil.example.com/"}
-    )
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcDiscoveryError, match="redirects"):
-        await client.async_metadata()
-
-
-async def test_token_endpoint_does_not_follow_redirects(
-    client: OidcClient, mock_idp: AiohttpClientMocker
-) -> None:
-    """Test the client secret is not replayed to a redirect target."""
-    mock_idp.post(
-        TOKEN_URL, status=307, headers={"Location": "http://evil.example.com/"}
-    )
-
-    with pytest.raises(OidcTokenError, match="redirects elsewhere"):
-        await client.async_refresh_token("refresh")
-
-
-async def test_userinfo_does_not_follow_redirects(
-    client: OidcClient, mock_idp: AiohttpClientMocker
-) -> None:
-    """Test the access token is not replayed to a redirect target."""
-    mock_idp.get(
-        USERINFO_URL, status=302, headers={"Location": "http://evil.example.com/"}
-    )
-
-    with pytest.raises(OidcError, match="redirects"):
-        await client.async_merge_userinfo({"sub": SUBJECT}, "at")
-
-
-async def test_revocation_ignores_discovery_failure(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test an identity provider outage cannot block local token removal."""
-    aioclient_mock.get(DISCOVERY_URL, status=503)
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    await client.async_revoke_token("refresh")
-
-
-async def test_verify_id_token(client: OidcClient) -> None:
-    """Test a valid ID token is accepted."""
-    claims = await client.async_verify_id_token(
-        make_id_token(ISSUER, CLIENT_ID, nonce="the-nonce"), nonce="the-nonce"
-    )
-
-    assert claims["sub"] == SUBJECT
-    assert claims["preferred_username"] == "alice"
-
-
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    [
-        ({"aud": "another-client"}, "Audience"),
-        ({"iss": "https://evil.example.com"}, "issuer"),
-        ({"exp": int(time.time()) - 3600}, "expired"),
-        ({"sub": None}, "sub"),
-    ],
-    ids=["wrong-audience", "wrong-issuer", "expired", "missing-subject"],
-)
-async def test_verify_id_token_rejects_bad_claims(
-    client: OidcClient,
-    overrides: dict[str, Any],
-    match: str,
-) -> None:
-    """Test ID tokens with unusable registered claims are refused."""
-    with pytest.raises(OidcIdTokenError, match=match):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, **overrides)
-        )
-
-
-async def test_verify_id_token_rejects_foreign_signature(client: OidcClient) -> None:
-    """Test an ID token signed by another key is refused."""
-    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-    with pytest.raises(OidcIdTokenError):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, key=other_key)
-        )
-
-
-async def test_verify_id_token_rejects_symmetric_algorithm(
-    client: OidcClient,
-) -> None:
-    """Test an ID token signed with the client secret is refused."""
-    token = jwt.encode(
-        {
-            "iss": ISSUER,
-            "sub": SUBJECT,
-            "aud": CLIENT_ID,
-            "exp": int(time.time()) + 3600,
-            "iat": int(time.time()),
-        },
-        "a-shared-secret-long-enough-for-hs256",
-        algorithm="HS256",
-        headers={"kid": KEY_ID},
-    )
-
-    with pytest.raises(OidcIdTokenError, match="unaccepted algorithm"):
-        await client.async_verify_id_token(token)
-
-
-async def test_verify_id_token_rejects_unsigned_token(client: OidcClient) -> None:
-    """Test an unsigned ID token is refused."""
-    token = jwt.encode(
-        {
-            "iss": ISSUER,
-            "sub": SUBJECT,
-            "aud": CLIENT_ID,
-            "exp": int(time.time()) + 3600,
-            "iat": int(time.time()),
-        },
-        None,
-        algorithm="none",
-    )
-
-    with pytest.raises(OidcIdTokenError, match="unaccepted algorithm"):
-        await client.async_verify_id_token(token)
-
-
-async def test_verify_id_token_rejects_nonce_mismatch(client: OidcClient) -> None:
-    """Test an ID token minted for another login attempt is refused."""
-    with pytest.raises(OidcIdTokenError, match="nonce"):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, nonce="other"), nonce="expected"
-        )
-
-
 def expected_at_hash(access_token: str) -> str:
     """Return the at_hash an RS256 ID token should carry for an access token."""
     digest = hashlib.sha256(access_token.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest[:16]).decode("ascii").rstrip("=")
-
-
-async def test_verify_id_token_accepts_matching_at_hash(client: OidcClient) -> None:
-    """Test an ID token bound to the access token it came with is accepted."""
-    claims = await client.async_verify_id_token(
-        make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("the-access-token")),
-        access_token="the-access-token",
-    )
-
-    assert claims["sub"] == SUBJECT
-
-
-async def test_verify_id_token_rejects_foreign_at_hash(client: OidcClient) -> None:
-    """Test an ID token issued for a different access token is refused."""
-    with pytest.raises(OidcIdTokenError, match="at_hash"):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("another-token")),
-            access_token="the-access-token",
-        )
-
-
-async def test_verify_id_token_rejects_non_ascii_access_token(
-    client: OidcClient,
-) -> None:
-    """Test a non-ASCII access token fails the binding instead of crashing."""
-    with pytest.raises(OidcIdTokenError, match="at_hash"):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, at_hash="unused"),
-            access_token="non-ascii-\u00e9",
-        )
-
-
-async def test_verify_id_token_without_at_hash(client: OidcClient) -> None:
-    """Test at_hash stays optional, as the code flow allows."""
-    claims = await client.async_verify_id_token(
-        make_id_token(ISSUER, CLIENT_ID), access_token="the-access-token"
-    )
-
-    assert claims["sub"] == SUBJECT
-
-
-async def test_verify_id_token_at_hash_needs_the_access_token(
-    client: OidcClient,
-) -> None:
-    """Test at_hash is skipped when there is no access token to compare with."""
-    claims = await client.async_verify_id_token(
-        make_id_token(ISSUER, CLIENT_ID, at_hash=expected_at_hash("the-access-token"))
-    )
-
-    assert claims["sub"] == SUBJECT
-
-
-async def test_verify_id_token_rejects_foreign_authorized_party(
-    client: OidcClient,
-) -> None:
-    """Test an ID token authorized for another client is refused."""
-    with pytest.raises(OidcIdTokenError, match="azp"):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, azp="another-client")
-        )
-
-
-async def test_verify_id_token_requires_azp_for_multiple_audiences(
-    client: OidcClient,
-) -> None:
-    """Test a multi audience ID token without an azp claim is refused."""
-    with pytest.raises(OidcIdTokenError, match="azp"):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, aud=[CLIENT_ID, "another-client"])
-        )
-
-
-async def test_verify_id_token_refetches_rotated_keys(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-) -> None:
-    """Test an unknown key id makes the key set be fetched again."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json={"keys": [jwk(kid="retired-key")]})
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-    now = int(time.time())
-    await client.async_verify_id_token(
-        jwt.encode(
-            {
-                "iss": ISSUER,
-                "aud": CLIENT_ID,
-                "sub": SUBJECT,
-                "iat": now,
-                "exp": now + 60,
-            },
-            signing_key(),
-            algorithm="RS256",
-            headers={"kid": "retired-key"},
-        )
-    )
-
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
-
-    # Rotation right after a regular fetch still gets the new key.
-    claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-
-    assert claims["sub"] == SUBJECT
-
-
-async def test_verify_id_token_refuses_another_subject(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a refreshed ID token must keep the subject of the session."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-    token = make_id_token(ISSUER, CLIENT_ID, sub="someone-else")
-
-    with pytest.raises(OidcSubjectChangedError):
-        await client.async_verify_id_token(token, expected_subject=SUBJECT)
-    assert (await client.async_verify_id_token(token))["sub"] == "someone-else"
-
-
-async def test_unknown_key_ids_refetch_once_per_window(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    freezer: FrozenDateTimeFactory,
-) -> None:
-    """Test bogus key ids can't make Home Assistant hammer the identity provider."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json={"keys": [jwk()]})
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-    await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-    bogus = jwt.encode(
-        {"iss": ISSUER}, signing_key(), algorithm="RS256", headers={"kid": "bogus"}
-    )
-
-    for _ in range(3):
-        with pytest.raises(OidcIdTokenError, match="No key"):
-            await client.async_verify_id_token(bogus)
-    fetches = [call for call in aioclient_mock.mock_calls if call[1] == URL(JWKS_URL)]
-    assert len(fetches) == 2
-
-    freezer.tick(JWKS_REFETCH_COOLDOWN)
-    with pytest.raises(OidcIdTokenError, match="No key"):
-        await client.async_verify_id_token(bogus)
-    fetches = [call for call in aioclient_mock.mock_calls if call[1] == URL(JWKS_URL)]
-    assert len(fetches) == 3
-
-
-async def test_verify_id_token_rejects_malformed_jwks(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-) -> None:
-    """Test a non-object key set is reported as an OIDC validation error."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER))
-    aioclient_mock.get(JWKS_URL, json=[])
-    client = OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-    with pytest.raises(OidcIdTokenError, match="key set"):
-        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-
-
-def _client_with_jwk(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    jwk: dict[str, Any],
-    **discovery: Any,
-) -> OidcClient:
-    """Return a client whose provider publishes exactly this key."""
-    aioclient_mock.get(DISCOVERY_URL, json=discovery_document(ISSUER, **discovery))
-    aioclient_mock.get(JWKS_URL, json={"keys": [jwk]})
-    return OidcClient(hass, issuer=ISSUER, client_id=CLIENT_ID)
-
-
-@pytest.mark.parametrize(
-    ("metadata", "match"),
-    [
-        ({"use": "enc"}, "not published"),
-        ({"key_ops": ["encrypt"]}, "not published"),
-        # A malformed key is dropped when the key set loads.
-        ({"key_ops": "verify"}, "no usable key"),
-        ({"use": 1}, "no usable key"),
-    ],
-    ids=["encryption-use", "no-verify-operation", "malformed-ops", "malformed-use"],
-)
-async def test_verify_id_token_rejects_a_key_not_published_for_signing(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    metadata: dict[str, Any],
-    match: str,
-) -> None:
-    """Test a key the issuer did not publish for verifying is not trusted."""
-    client = _client_with_jwk(hass, aioclient_mock, jwk(**metadata))
-
-    with pytest.raises(OidcIdTokenError, match=match):
-        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-
-
-@pytest.mark.parametrize(
-    "metadata",
-    [{}, {"use": None}, {"key_ops": ["verify"]}, {"use": None, "key_ops": None}],
-    ids=["declared-sig", "no-use", "verify-operation", "no-metadata"],
-)
-async def test_verify_id_token_accepts_a_signing_key(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    metadata: dict[str, Any],
-) -> None:
-    """Test optional JWK metadata staying absent keeps normal providers working."""
-    client = _client_with_jwk(hass, aioclient_mock, jwk(**metadata))
-
-    claims = await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-
-    assert claims["sub"] == SUBJECT
-
-
-async def test_verify_id_token_rejects_a_key_of_another_type(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-) -> None:
-    """Test a published key that can't verify the token's algorithm is refused."""
-    ec_key = json.loads(
-        ECAlgorithm.to_jwk(ec.generate_private_key(ec.SECP256R1()).public_key())
-    )
-    client = _client_with_jwk(
-        hass, aioclient_mock, ec_key | {"kid": KEY_ID, "use": "sig"}
-    )
-
-    with pytest.raises(OidcIdTokenError, match="does not fit"):
-        await client.async_verify_id_token(make_id_token(ISSUER, CLIENT_ID))
-
-
-async def test_verify_id_token_binds_the_algorithm_the_key_declares(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-) -> None:
-    """Test a key declaring one algorithm cannot verify another."""
-    client = _client_with_jwk(
-        hass,
-        aioclient_mock,
-        jwk(alg="RS256"),
-        id_token_signing_alg_values_supported=["RS256", "RS512"],
-    )
-
-    with pytest.raises(OidcIdTokenError):
-        await client.async_verify_id_token(
-            make_id_token(ISSUER, CLIENT_ID, algorithm="RS512")
-        )
-
-
-async def test_verify_id_token_allows_any_advertised_algorithm_without_a_declaration(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-) -> None:
-    """Test a key that declares no algorithm is not pinned to a guessed one."""
-    client = _client_with_jwk(
-        hass,
-        aioclient_mock,
-        jwk(alg=None),
-        id_token_signing_alg_values_supported=["RS256", "RS512"],
-    )
-
-    claims = await client.async_verify_id_token(
-        make_id_token(ISSUER, CLIENT_ID, algorithm="RS512")
-    )
-
-    assert claims["sub"] == SUBJECT
-
-
-@pytest.mark.parametrize(
-    ("body", "error"),
-    [
-        pytest.param({"error": "invalid_grant"}, OidcInvalidGrantError, id="grant"),
-        pytest.param({}, OidcInvalidGrantError, id="no-error-code"),
-        # An expired client secret must not sign everybody out.
-        pytest.param({"error": "invalid_client"}, OidcTokenError, id="client"),
-    ],
-)
-async def test_token_request_reports_a_rejected_grant(
-    client: OidcClient,
-    aioclient_mock: AiohttpClientMocker,
-    body: dict[str, str],
-    error: type[OidcTokenError],
-) -> None:
-    """Test only a rejected grant is reported as the end of the session."""
-    aioclient_mock.post(TOKEN_URL, status=400, json=body)
-
-    with pytest.raises(error) as err:
-        await client.async_refresh_token("dead-token")
-
-    assert type(err.value) is error
-
-
-async def test_token_request_refuses_an_oversized_response(
-    client: OidcClient, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a token response far larger than any real one is refused."""
-    aioclient_mock.post(TOKEN_URL, text=" " * (MAX_RESPONSE_BYTES + 1))
-
-    with pytest.raises(OidcTokenError, match="more than"):
-        await client.async_exchange_code(
-            code="code", redirect_uri=REDIRECT_URI, code_verifier="verifier"
-        )
-
-
-async def test_token_request_reports_invalid_json(
-    client: OidcClient, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a response that is not JSON is reported as a token error."""
-    aioclient_mock.post(TOKEN_URL, text="<html>")
-
-    with pytest.raises(OidcTokenError, match="invalid JSON"):
-        await client.async_refresh_token("some-token")
-
-
-@pytest.mark.parametrize(
-    "response",
-    [
-        pytest.param({"status": 503, "json": {}}, id="server-error"),
-        pytest.param({"status": 429, "json": {}}, id="rate-limited"),
-        pytest.param({"exc": ClientError()}, id="unreachable"),
-    ],
-)
-async def test_token_request_reports_transient_error(
-    client: OidcClient, aioclient_mock: AiohttpClientMocker, response: dict[str, Any]
-) -> None:
-    """Test a failure the identity provider may recover from is retryable."""
-    aioclient_mock.post(TOKEN_URL, **response)
-
-    with pytest.raises(OidcTransientError):
-        await client.async_refresh_token("some-token")
-
-
-async def test_token_request_uses_basic_auth(
-    hass: HomeAssistant, mock_idp: AiohttpClientMocker
-) -> None:
-    """Test the client secret is sent in the authorization header by default."""
-    mock_idp.post(TOKEN_URL, json={"access_token": "at", "token_type": "Bearer"})
-    client = OidcClient(
-        hass, issuer=ISSUER, client_id=CLIENT_ID, client_secret="s3cret"
-    )
-
-    await client.async_refresh_token("refresh")
-
-    headers = mock_idp.mock_calls[-1][3]
-    assert headers["Authorization"].startswith("Basic ")
-    assert "client_secret" not in mock_idp.mock_calls[-1][2]
-
-
-async def test_token_request_uses_post_auth_when_advertised(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test the client secret goes in the body when basic auth is unsupported."""
-    aioclient_mock.get(
-        DISCOVERY_URL,
-        json=discovery_document(
-            ISSUER, token_endpoint_auth_methods_supported=["client_secret_post"]
-        ),
-    )
-    aioclient_mock.post(TOKEN_URL, json={"access_token": "at", "token_type": "Bearer"})
-    client = OidcClient(
-        hass, issuer=ISSUER, client_id=CLIENT_ID, client_secret="s3cret"
-    )
-
-    await client.async_refresh_token("refresh")
-
-    assert aioclient_mock.mock_calls[-1][2]["client_secret"] == "s3cret"
-
-
-async def test_token_request_rejects_unsupported_client_auth(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-) -> None:
-    """Test a secret is not sent with an explicitly unsupported auth method."""
-    aioclient_mock.get(
-        DISCOVERY_URL,
-        json=discovery_document(
-            ISSUER, token_endpoint_auth_methods_supported=["private_key_jwt"]
-        ),
-    )
-    aioclient_mock.post(TOKEN_URL, json={"access_token": "at", "token_type": "Bearer"})
-    client = OidcClient(
-        hass, issuer=ISSUER, client_id=CLIENT_ID, client_secret="s3cret"
-    )
-
-    with pytest.raises(OidcTokenError, match="authentication method"):
-        await client.async_refresh_token("refresh")
-
-    assert not any(call[0] == "POST" for call in aioclient_mock.mock_calls)
 
 
 async def _start_login(
@@ -1166,11 +428,12 @@ async def test_login_flow_revokes_refresh_token_after_abort(
                 "access_token": "at",
                 "token_type": "Bearer",
                 "refresh_token": "unadopted-rt",
+                "id_token": make_id_token(ISSUER, CLIENT_ID, nonce="another-login"),
             },
         )
 
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "missing_id_token"
+    assert result["reason"] == "invalid_id_token"
     revoke_token.assert_awaited_once_with("unadopted-rt")
 
 
@@ -3112,7 +2375,7 @@ async def test_discover_and_validate_identity_provider_helpers(
         await oidc_auth.async_discover_identity_provider(
             hass, "https://bad.example.com/discovery"
         )
-    assert err.value.reason == "invalid_discovery"
+    assert err.value.reason == "cannot_connect"
 
     aioclient_mock.get("https://malformed.example.com/discovery", json=[])
     with pytest.raises(oidc_auth.IdentityProviderError) as err:
@@ -3150,7 +2413,7 @@ async def test_remove_identity_provider_suspends_revokes_and_reports_locked_user
         json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
     )
     aioclient_mock.post(f"{ISSUER}/revoke", status=200)
-    await provider.child.async_client().async_metadata()
+    await provider.child.async_client().async_check()
     await manager.async_create_user("Owner")
     locked = await manager.async_create_user("Locked")
     kept = await manager.async_create_user("Kept")
@@ -3227,7 +2490,7 @@ async def test_suspend_then_end_sessions_still_revokes(
         json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
     )
     aioclient_mock.post(f"{ISSUER}/revoke", status=200)
-    await provider.child.async_client().async_metadata()
+    await provider.child.async_client().async_check()
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials(
         {"issuer": ISSUER, "subject": SUBJECT}
@@ -3254,7 +2517,7 @@ async def test_suspend_then_remove_still_revokes(
         json=discovery_document(ISSUER, revocation_endpoint=f"{ISSUER}/revoke"),
     )
     aioclient_mock.post(f"{ISSUER}/revoke", status=200)
-    await provider.child.async_client().async_metadata()
+    await provider.child.async_client().async_check()
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials(
         {"issuer": ISSUER, "subject": SUBJECT}
@@ -3321,7 +2584,7 @@ async def test_reactivation_replaces_revocation_client(
         title="Example ID",
         spec=make_spec(issuer=new_issuer, accounts=AccountPolicy.PROVISION),
     )
-    await provider.child.async_client().async_metadata()
+    await provider.child.async_client().async_check()
     user = await manager.async_create_user("Alice")
     credentials = provider.child.async_create_credentials(
         {"issuer": new_issuer, "subject": SUBJECT}
@@ -3535,8 +2798,9 @@ async def test_register_wraps_runtime_client_error(manager: auth.AuthManager) ->
     assert isinstance(root, oidc_auth.OidcAuthProvider)
 
     with (
-        patch.object(
-            OpenIDConnect, "client_class", Mock(side_effect=ValueError("bad issuer"))
+        patch(
+            "homeassistant.auth.providers.oidc.spec.OidcClient",
+            Mock(side_effect=ValueError("bad issuer")),
         ),
         pytest.raises(oidc_auth.IdentityProviderError) as err,
     ):
@@ -3594,7 +2858,7 @@ async def test_child_flow_provider_unavailable(
         "login_callback_private": True,
     }
     with patch.object(
-        client, "async_metadata", AsyncMock(side_effect=OidcError("down"))
+        client, "async_authorize_url", AsyncMock(side_effect=OidcError("down"))
     ):
         result = await flow.async_step_init()
 
@@ -3608,7 +2872,7 @@ async def test_sign_in_aborts_with_the_reason_of_the_client(
     flow = oidc_auth.OidcLoginFlow(provider.child)
     client = AsyncMock()
     client.async_identity.side_effect = OidcSignInError(
-        "missing_subject", "ID token has no subject claim"
+        "invalid_id_token", "Rejected the ID token"
     )
 
     result, keep_refresh_token = await flow._async_sign_in(
@@ -3617,7 +2881,7 @@ async def test_sign_in_aborts_with_the_reason_of_the_client(
         provider.child.generation,
     )
 
-    assert result["reason"] == "missing_subject"
+    assert result["reason"] == "invalid_id_token"
     assert keep_refresh_token is False
 
 
