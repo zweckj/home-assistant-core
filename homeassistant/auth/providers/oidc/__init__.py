@@ -69,6 +69,9 @@ _LOGGER = logging.getLogger(__name__)
 
 CONF_ACCOUNT_NAME = "account_name"
 
+# What aiooidc compares a refreshed ID token with; the rest is not stored.
+_REFRESH_CHECKED_CLAIMS = ("iss", "sub", "aud", "azp", "auth_time", "nonce")
+
 __all__ = [
     "AccountPolicy",
     "IdentityProvider",
@@ -713,7 +716,9 @@ class OidcIdentityProvider(AuthProvider):
         session = OidcSession(
             credential_id=credential_id,
             idp_id=cast(str, self.id),
-            subject=str(claims["sub"]),
+            id_token_claims={
+                name: claims[name] for name in _REFRESH_CHECKED_CLAIMS if name in claims
+            },
             refresh_token=tokens.refresh_token,
             is_admin=_grants_admin(protocol, claims),
         )
@@ -870,10 +875,10 @@ class OidcIdentityProvider(AuthProvider):
         claims: dict[str, Any] | None = None
         if tokens.id_token is not None:
             try:
-                claims = await client.async_verify_id_token(
+                claims = await client.async_verify_refreshed_id_token(
                     tokens.id_token,
+                    original_claims=session.id_token_claims,
                     access_token=tokens.access_token,
-                    expected_subject=session.subject,
                 )
             except OidcSubjectChangedError:
                 _LOGGER.warning("Refreshed ID token no longer matches the OIDC session")
