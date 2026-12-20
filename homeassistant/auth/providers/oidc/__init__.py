@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import logging
 import secrets
-from typing import TYPE_CHECKING, Any, override
+from typing import Any, override
 from weakref import WeakValueDictionary
 
 from aiooidc.rp import (
@@ -554,15 +554,11 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(reason="token_request_failed")
 
         try:
-            # The library refuses a code response without an ID token.
-            if TYPE_CHECKING:
-                assert tokens.id_token is not None
             try:
                 claims = await client.verify_id_token(
                     tokens.id_token,
                     nonce=self._nonce,
                     access_token=tokens.access_token,
-                    expected_subject=None,
                 )
             except OidcError as err:
                 _LOGGER.error("Rejected the ID token: %s", err)

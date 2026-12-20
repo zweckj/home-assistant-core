@@ -15,7 +15,7 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 - The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the [`aiooidc`](https://github.com/zweckj/aiooidc) library at its pinned version. Identity provider integrations are reviewed as configuration.
 - Adding an identity provider must not touch this package. One that needs a capability the spec cannot express is an engine change and needs a new audit.
 - The spec is a public API, so it changes additively.
-- The OpenID Connect protocol (discovery, token requests, key sets, ID token verification) is in `aiooidc`, a core dependency pinned to an exact version. Its README lists the rules it enforces, each with the test that proves it. A bump is an audit event: a pull request with only the bump.
+- The OpenID Connect protocol (discovery, token requests, key sets, ID token verification) is in `aiooidc`, a core dependency pinned to an exact version. Its [protocol behavior](https://github.com/zweckj/aiooidc/blob/main/docs/protocol-behavior.md) page lists the rules it enforces, each with the tests that prove it. A bump is an audit event: a pull request with only the bump.
 
 ### The spec is data
 
