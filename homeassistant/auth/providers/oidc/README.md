@@ -15,7 +15,7 @@ Decisions come first: each one has a reason, and reversing it needs a better rea
 - The audit boundary is this package, the child provider hook in `homeassistant/auth/__init__.py` and `homeassistant/auth/providers/__init__.py`, `homeassistant/components/auth/` (views, the authorization code store, the platform bridge and the public exports), `homeassistant/components/config/auth_provider_oidc.py`, and the [`aiooidc`](https://github.com/zweckj/aiooidc) library at its pinned version. Identity provider integrations are reviewed as configuration, and their protocol client, if any, as security code.
 - Adding an identity provider must not touch this package. One that needs a capability the spec cannot express, such as `private_key_jwt` or `response_mode=form_post`, is an engine change and needs a new audit.
 - The spec is a public API because custom integrations can use it, so it changes additively.
-- The OpenID Connect and OAuth2 protocol (discovery, token requests, key sets, ID token verification, userinfo, revocation) is in `aiooidc`, a core dependency pinned to an exact version. Its README lists the rules it enforces, each with the test that proves it. A bump is an audit event: a pull request with only the bump.
+- The OpenID Connect and OAuth2 protocol (discovery, token requests, key sets, ID token verification, userinfo, revocation) is in `aiooidc`, a core dependency pinned to an exact version. Its [protocol behavior](https://github.com/zweckj/aiooidc/blob/main/docs/protocol-behavior.md) page lists the rules it enforces, each with the tests that prove it. A bump is an audit event: a pull request with only the bump.
 
 ### The spec is data, and integration code in the auth path is limited to protocol hooks
 
@@ -116,7 +116,7 @@ This applies to `PROVISION`. Credentials are only checked during login, which yi
 
 - Each session carries a `revalidate_after` deadline. A worker pass runs every minute and refreshes silently once a session is halfway there, leaving retry margin even at the five-minute minimum.
 - That deadline is enforced locally, before any network work. A provider that is unreachable, or that keeps failing, cannot hold a session open past it.
-- Success pushes the deadline out. An ID token in the refresh response is verified with the session's subject as the expected subject (OIDC Core 12.2): another subject ends the session at once, while an ID token that fails verification for another reason leaves the session to its deadline.
+- Success pushes the deadline out. An ID token in the refresh response is held to the sign-in's (OIDC Core 12.2): the session keeps the claims `aiooidc` compares it with (`iss`, `sub`, `aud`, `azp`, `auth_time`, `nonce`) and nothing else of the ID token. Another subject ends the session at once, while an ID token that fails verification for another reason, a changed `aud` or `auth_time` included, leaves the session to its deadline.
 - Revalidation proves liveness and re-applies authorization. A refreshed ID token carrying `groups` is authoritative and can promote or demote. One that omits them says nothing about entitlement, so the grant is left for the next interactive login rather than read as renewed or withdrawn.
 - The display name and username are read once, while the account is created, so a refresh never renames anybody.
 - `invalid_grant` drops the session and every Home Assistant refresh token derived from it. A session with no external refresh token is dropped at its hard deadline; until then `async_validate_refresh_token` rejects late attempts.

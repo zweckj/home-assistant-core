@@ -144,7 +144,7 @@ async def seed_session(
     session = OidcSession(
         credential_id=credentials.id,
         idp_id=IDP_ID,
-        subject=subject,
+        id_token_claims={"iss": ISSUER, "sub": subject, "aud": CLIENT_ID},
         refresh_token=refresh_token,
         is_admin=is_admin,
     )
@@ -296,6 +296,13 @@ async def test_login_flow(
 
     session = provider.root.data.sessions[credentials.id]
     assert session.refresh_token == "rt"
+    # Only what a refreshed ID token is compared with, not the profile.
+    assert session.id_token_claims == {
+        "iss": ISSUER,
+        "sub": SUBJECT,
+        "aud": CLIENT_ID,
+        "nonce": query["nonce"],
+    }
 
 
 async def test_login_flow_refused_when_not_configured(
@@ -1237,6 +1244,37 @@ async def test_revalidation_rejects_id_token_for_another_subject(
     assert manager.async_get_refresh_token(refresh_token.id) is None
 
 
+async def test_revalidation_holds_a_refreshed_id_token_to_the_sign_in(
+    hass: HomeAssistant,
+    manager: auth.AuthManager,
+    provider: OidcProvider,
+    mock_idp: AiohttpClientMocker,
+) -> None:
+    """Test a refreshed ID token naming another sign-in does not confirm a session."""
+    user = await manager.async_create_user("Alice")
+    credentials = provider.child.async_create_credentials({"subject": SUBJECT})
+    await manager.async_link_user(user, credentials)
+    session = await seed_session(provider, credentials, refresh_token="rt", due=True)
+    session.id_token_claims["auth_time"] = 1000
+    deadline = session.revalidate_after
+
+    mock_idp.post(
+        TOKEN_URL,
+        json={
+            "access_token": "at2",
+            "token_type": "Bearer",
+            "refresh_token": "rt2",
+            "id_token": make_id_token(ISSUER, CLIENT_ID, auth_time=2000),
+        },
+    )
+    async_fire_time_changed(hass, dt_util.utcnow() + dt_util.dt.timedelta(minutes=6))
+    await hass.async_block_till_done()
+
+    session = provider.root.data.sessions[credentials.id]
+    assert session.refresh_token == "rt2"
+    assert session.revalidate_after == deadline
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -1265,7 +1303,7 @@ async def test_revalidation_keeps_rotated_token_when_id_token_fails(
                 access_token="at2", id_token="new-id-token", refresh_token="new-rt"
             ),
         ),
-        patch.object(client, "async_verify_id_token", side_effect=error),
+        patch.object(client, "async_verify_refreshed_id_token", side_effect=error),
     ):
         async_fire_time_changed(hass, dt_util.utcnow() + REVALIDATE_CHECK_INTERVAL)
         await hass.async_block_till_done()
@@ -2089,7 +2127,7 @@ async def test_changing_transport_security_ends_sessions(
                 "credential-id": {
                     "credential_id": "credential-id",
                     "idp_id": IDP_ID,
-                    "subject": SUBJECT,
+                    "id_token_claims": {"sub": SUBJECT},
                     "revalidate_after": "tomorrow",
                 }
             },
@@ -2633,7 +2671,7 @@ async def test_reactivation_replaces_revocation_client(
                     "credential-id": {
                         "credential_id": "credential-id",
                         "idp_id": "missing-idp",
-                        "subject": SUBJECT,
+                        "id_token_claims": {"sub": SUBJECT},
                     }
                 },
             },
@@ -2960,7 +2998,7 @@ async def test_revalidation_skips_a_provider_whose_pass_still_runs(
         OidcSession(
             credential_id="due-credential",
             idp_id=IDP_ID,
-            subject=SUBJECT,
+            id_token_claims={"sub": SUBJECT},
             refresh_token="rt",
             refresh_after=0,
             revalidate_after=time.time() + 3600,
@@ -3041,7 +3079,7 @@ async def test_revalidation_expires_sessions_of_missing_providers(
         OidcSession(
             credential_id="future-refresh-credential",
             idp_id="missing-idp",
-            subject=SUBJECT,
+            id_token_claims={"sub": SUBJECT},
             refresh_after=time.time() + 60,
             revalidate_after=time.time() + 120,
         )
@@ -3050,7 +3088,7 @@ async def test_revalidation_expires_sessions_of_missing_providers(
         OidcSession(
             credential_id="dormant-credential",
             idp_id="missing-idp",
-            subject=SUBJECT,
+            id_token_claims={"sub": SUBJECT},
             refresh_after=0,
             revalidate_after=0,
         )
@@ -3075,7 +3113,7 @@ async def test_end_admin_session_skips_owner_group_update(
     session = OidcSession(
         credential_id=credentials.id,
         idp_id=IDP_ID,
-        subject=SUBJECT,
+        id_token_claims={"sub": SUBJECT},
         is_admin=True,
     )
     provider.root.data.async_set_session(session)
@@ -3128,7 +3166,9 @@ async def test_revalidation_does_not_overwrite_a_login_during_id_token_checks(
                 access_token="at2", id_token="id", refresh_token="rotated-rt"
             ),
         ),
-        patch.object(client, "async_verify_id_token", side_effect=verify_id_token),
+        patch.object(
+            client, "async_verify_refreshed_id_token", side_effect=verify_id_token
+        ),
     ):
         revalidate = asyncio.create_task(
             provider.root._async_revalidate_sessions(dt_util.utcnow())
@@ -3198,7 +3238,7 @@ async def test_end_admin_session_skips_user_without_admin_group(
     session = OidcSession(
         credential_id=credentials.id,
         idp_id=IDP_ID,
-        subject=SUBJECT,
+        id_token_claims={"sub": SUBJECT},
         is_admin=True,
     )
     provider.root.data.async_set_session(session)
