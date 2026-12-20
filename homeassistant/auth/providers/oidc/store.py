@@ -34,11 +34,18 @@ class OidcSession:
 
     credential_id: str
     idp_id: str
-    subject: str
+    # The claims of the sign-in's ID token that a refreshed one has to repeat
+    # (OpenID Connect Core 12.2), sub among them.
+    id_token_claims: dict[str, Any]
     revalidate_after: float = 0.0
     refresh_after: float = 0.0
     refresh_token: str | None = None
     is_admin: bool = False
+
+    @property
+    def subject(self) -> str:
+        """Return the subject the identity provider knows the user by."""
+        return str(self.id_token_claims["sub"])
 
     def mark_validated(self, revalidate_interval: float) -> None:
         """Push the deadlines out after the identity provider confirmed us."""
@@ -72,7 +79,9 @@ _RECORD_SCHEMA = probatio.Schema(
 _SESSION_SCHEMA = probatio.Schema(
     {
         probatio.Required("idp_id"): str,
-        probatio.Required("subject"): str,
+        probatio.Required("id_token_claims"): probatio.Schema(
+            {probatio.Required("sub"): str}, extra=probatio.ALLOW_EXTRA
+        ),
         probatio.Optional("revalidate_after"): _TIMESTAMP,
         probatio.Optional("refresh_after"): _TIMESTAMP,
         probatio.Optional("refresh_token"): _OPTIONAL_STR,

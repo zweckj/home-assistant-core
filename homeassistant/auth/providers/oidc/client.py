@@ -201,19 +201,19 @@ class OidcClient(IdentityClient):
         return await self._rp.refresh(refresh_token)
 
     async def async_verify_id_token(
-        self,
-        id_token: str,
-        *,
-        nonce: str | None = None,
-        access_token: str | None = None,
-        expected_subject: str | None = None,
+        self, id_token: str, *, nonce: str, access_token: str
     ) -> dict[str, Any]:
-        """Verify an ID token and return its claims."""
+        """Verify the ID token of a sign-in and return its claims."""
         return await self._rp.verify_id_token(
-            id_token,
-            nonce=nonce,
-            access_token=access_token,
-            expected_subject=expected_subject,
+            id_token, nonce=nonce, access_token=access_token
+        )
+
+    async def async_verify_refreshed_id_token(
+        self, id_token: str, *, original_claims: Mapping[str, Any], access_token: str
+    ) -> dict[str, Any]:
+        """Verify an ID token returned by a refresh against the sign-in's claims."""
+        return await self._rp.verify_id_token(
+            id_token, original_claims=original_claims, access_token=access_token
         )
 
     async def async_merge_userinfo(

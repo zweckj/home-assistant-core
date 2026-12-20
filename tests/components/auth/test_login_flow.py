@@ -1406,7 +1406,7 @@ async def test_oidc_withdrawing_admin_reaches_an_open_connection(
         ),
         patch.object(
             oidc_client,
-            "async_verify_id_token",
+            "async_verify_refreshed_id_token",
             return_value=_OIDC_CLAIMS | {"groups": []},
         ),
     ):
