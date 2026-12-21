@@ -4,7 +4,7 @@
     'allowCredentials': list([
     ]),
     'rpId': 'ha.example.com',
-    'timeout': 60000,
+    'timeout': 300000,
     'userVerification': 'required',
   })
 # ---
@@ -17,7 +17,7 @@
       }),
     ]),
     'rpId': 'ha.example.com',
-    'timeout': 60000,
+    'timeout': 300000,
     'userVerification': 'required',
   })
 # ---
@@ -49,7 +49,7 @@
       'id': 'ha.example.com',
       'name': 'Home Assistant',
     }),
-    'timeout': 60000,
+    'timeout': 300000,
     'user': dict({
       'displayName': 'Alice',
       'name': 'Alice',
@@ -93,7 +93,7 @@
       'id': 'ha.example.com',
       'name': 'Home Assistant',
     }),
-    'timeout': 60000,
+    'timeout': 300000,
     'user': dict({
       'displayName': 'Alice',
       'name': 'Alice',
