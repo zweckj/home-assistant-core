@@ -153,6 +153,7 @@ from homeassistant.auth.providers import (
     AuthProvider,
     InvalidStepUpError,
     StepUpAttemptsExceededError,
+    StepUpUnavailableError,
 )
 from homeassistant.auth.providers.oidc import (
     IdentityProvider,
@@ -829,12 +830,14 @@ async def websocket_start_step_up(
     if (provider := _async_step_up_provider(hass, connection, msg)) is None:
         return
 
-    connection.send_result(
-        msg["id"],
-        await provider.async_start_step_up(
+    try:
+        data = await provider.async_start_step_up(
             connection.user, AuthFlowContext(origin=connection.origin)
-        ),
-    )
+        )
+    except StepUpUnavailableError as err:
+        connection.send_error(msg["id"], "step_up_unavailable", str(err))
+        return
+    connection.send_result(msg["id"], data)
 
 
 @websocket_api.websocket_command(

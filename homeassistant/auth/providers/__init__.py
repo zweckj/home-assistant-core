@@ -49,6 +49,10 @@ class InvalidStepUpError(HomeAssistantError):
     """Raised when a signed in user could not be verified again."""
 
 
+class StepUpUnavailableError(HomeAssistantError):
+    """Raised when a provider cannot verify this user again from this connection."""
+
+
 class StepUpAttemptsExceededError(InvalidStepUpError):
     """Raised when a user tried to verify themselves again too often."""
 
