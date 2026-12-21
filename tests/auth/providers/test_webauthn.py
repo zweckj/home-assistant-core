@@ -16,7 +16,7 @@ from webauthn.helpers.bytes_to_base64url import bytes_to_base64url
 
 from homeassistant.auth import LastLoginMethodError
 from homeassistant.auth.models import AuthFlowContext, AuthFlowResult, Credentials, User
-from homeassistant.auth.providers import webauthn
+from homeassistant.auth.providers import StepUpUnavailableError, webauthn
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import async_process_ha_core_config
 from homeassistant.data_entry_flow import FlowResultType
@@ -184,19 +184,24 @@ async def test_deleting_an_unknown_passkey(
     assert _credential_ids(provider, other) == ["credential-2"]
 
 
-async def test_deleting_a_passkey_revokes_its_pending_logins(
+async def test_deleting_a_passkey_ends_its_sessions(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
-    """Test a code minted before the deletion cannot be redeemed afterwards."""
-    user, [credentials, _] = await _linked_user(
+    """Test the sessions a passkey signed in end when it is deleted."""
+    user, [credentials, other] = await _linked_user(
         hass, provider, "credential-1", "credential-2"
     )
-    revoked: list[Credentials] = []
-    hass.auth.async_add_credentials_revoked_listener(revoked.append)
+    from_passkey = await hass.auth.async_create_refresh_token(
+        user, CLIENT_ID, credential=credentials
+    )
+    from_other = await hass.auth.async_create_refresh_token(
+        user, CLIENT_ID, credential=other
+    )
 
     await provider.async_delete_credential(user, "credential-1")
 
-    assert revoked == [credentials]
+    assert hass.auth.async_get_refresh_token(from_passkey.id) is None
+    assert hass.auth.async_get_refresh_token(from_other.id) is from_other
 
 
 @pytest.mark.usefixtures("served_origin")
@@ -384,7 +389,7 @@ async def test_start_step_up_needs_an_origin(
     """Test a passkey ceremony cannot start without an origin to run it for."""
     user, _ = await _linked_user(hass, provider, "credential-1")
 
-    with pytest.raises(webauthn.InvalidAuthError):
+    with pytest.raises(StepUpUnavailableError):
         await provider.async_start_step_up(user, context)
 
 
@@ -395,6 +400,8 @@ async def test_start_step_up_offers_the_users_passkeys(
     """Test starting a step up scopes the ceremony to the user's own passkeys."""
     user, _ = await _linked_user(hass, provider, "credential-1", "credential-2")
     await _linked_user(hass, provider, "credential-3")
+    # Made on another host, so it cannot sign this ceremony.
+    await _add_passkey(hass, provider, user, "credential-4", rp_id="old.example.com")
 
     options = await provider.async_start_step_up(user, STEP_UP_CONTEXT)
 
@@ -402,6 +409,81 @@ async def test_start_step_up_offers_the_users_passkeys(
         {"id": "credential-1", "type": "public-key"},
         {"id": "credential-2", "type": "public-key"},
     ]
+
+
+@pytest.mark.usefixtures("served_origin")
+async def test_start_step_up_needs_a_passkey_for_this_host(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a step up is unavailable where the user has no passkey."""
+    user = await hass.auth.async_create_user("Alice")
+    await _add_passkey(hass, provider, user, "credential-1", rp_id="old.example.com")
+
+    with pytest.raises(StepUpUnavailableError, match="No passkey"):
+        await provider.async_start_step_up(user, STEP_UP_CONTEXT)
+
+
+@pytest.mark.usefixtures("served_origin")
+@pytest.mark.parametrize(
+    "user_handle",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"userHandle": None}, id="null"),
+    ],
+)
+async def test_step_up_accepts_an_assertion_without_user_handle(
+    hass: HomeAssistant,
+    provider: webauthn.WebAuthnProvider,
+    user_handle: dict[str, None],
+) -> None:
+    """Test a step up does not need the user handle, as the user is known."""
+    user = await hass.auth.async_create_user("Alice")
+    authenticator = SoftwareAuthenticator()
+    credentials = await _register(provider, user, authenticator)
+    options = await provider.async_start_step_up(user, STEP_UP_CONTEXT)
+    assertion = authenticator.get(options, ORIGIN, user.id)
+    del assertion["response"]["userHandle"]
+    assertion["response"] |= user_handle
+
+    await provider.async_verify_step_up(
+        user, {webauthn.CONF_AUTHENTICATION_CREDENTIAL: assertion}, STEP_UP_CONTEXT
+    )
+
+    assert credentials.data["sign_count"] == 1
+
+
+async def test_every_cloud_domain_is_served(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a passkey of the instance domain still counts next to a custom domain."""
+    user = await hass.auth.async_create_user("Alice")
+    instance = await _add_passkey(
+        hass, provider, user, "instance", rp_id="abc.ui.nabu.casa"
+    )
+    custom = await _add_passkey(hass, provider, user, "custom", rp_id="ha.custom.org")
+
+    with patch(
+        "homeassistant.helpers.network._get_cloud_urls",
+        return_value=["https://ha.custom.org", "https://abc.ui.nabu.casa"],
+    ):
+        assert provider.async_is_fallback_login(instance) is True
+        assert provider.async_is_fallback_login(custom) is True
+
+
+async def test_internationalized_host_is_its_ascii_relying_party(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test the relying party ID is the punycode browsers hash."""
+    await async_process_ha_core_config(
+        hass, {"external_url": "https://xn--bcher-kva.example"}
+    )
+    user = await hass.auth.async_create_user("Alice")
+
+    options = await provider.async_start_registration(
+        user, "https://xn--bcher-kva.example"
+    )
+
+    assert options["rp"]["id"] == "xn--bcher-kva.example"
 
 
 @pytest.mark.parametrize("context", [None, CONTEXT])
@@ -496,7 +578,7 @@ async def test_step_up_rejects_a_passkey_from_another_user(
     await _register(provider, bob, bobs)
     options = await provider.async_start_step_up(alice, STEP_UP_CONTEXT)
 
-    with pytest.raises(webauthn.InvalidStepUpError, match="does not belong"):
+    with pytest.raises(webauthn.InvalidStepUpError) as err:
         await provider.async_verify_step_up(
             alice,
             {
@@ -506,6 +588,7 @@ async def test_step_up_rejects_a_passkey_from_another_user(
             },
             STEP_UP_CONTEXT,
         )
+    assert str(err.value.__cause__) == "Passkey does not belong to this user."
 
 
 @pytest.mark.usefixtures("served_origin")

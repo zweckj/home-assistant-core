@@ -26,7 +26,11 @@ from homeassistant.auth.models import (
     AuthFlowContext,
     User,
 )
-from homeassistant.auth.providers.webauthn import WebAuthnCredential, WebAuthnProvider
+from homeassistant.auth.providers.webauthn import (
+    CEREMONY_TIMEOUT_MS,
+    WebAuthnCredential,
+    WebAuthnProvider,
+)
 from homeassistant.components.config import auth_provider_webauthn
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant
@@ -235,7 +239,8 @@ async def test_registered_passkeys_survive_reload(
     assert response == snapshot(exclude=props("created_at", "last_used_at"))
     before_reload = response["result"]
     assert isinstance(before_reload[0]["created_at"], float)
-    assert isinstance(before_reload[0]["last_used_at"], float)
+    # Registering is not using: only a sign-in sets it.
+    assert before_reload[0]["last_used_at"] is None
     await client.close()
 
     hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
@@ -434,7 +439,7 @@ async def test_registration_challenge_expires(
     provider, user = webauthn_account
     client = await _connect_user(hass, aiohttp_client, user, {"Origin": ORIGIN})
     options = await _start_registration(client, 1)
-    freezer.tick(timedelta(seconds=61))
+    freezer.tick(timedelta(milliseconds=CEREMONY_TIMEOUT_MS + 1000))
 
     await client.send_json(
         {
@@ -928,3 +933,43 @@ async def test_passkey_signs_in_and_steps_up(
     assert (await websocket.receive_json())["success"]
     assert credentials.data["sign_count"] == 2
     await _start_registration(websocket, 6)
+
+
+@pytest.mark.parametrize(
+    ("headers", "rp_id"),
+    [
+        pytest.param({}, "ha.example.com", id="missing-origin"),
+        pytest.param({"Origin": ORIGIN}, "old.example.com", id="no-passkey-here"),
+    ],
+)
+async def test_step_up_start_reports_when_a_passkey_cannot_be_used(
+    hass: HomeAssistant,
+    aiohttp_client: ClientSessionGenerator,
+    webauthn_account: tuple[WebAuthnProvider, User],
+    headers: dict[str, str],
+    rp_id: str,
+) -> None:
+    """Test a passkey step up that cannot run from here has its own error code."""
+    provider, user = webauthn_account
+    assert await async_setup_component(hass, "auth", {})
+    await hass.auth.async_link_user(
+        user,
+        provider.async_create_credentials(
+            asdict(
+                WebAuthnCredential(
+                    credential_id=CREDENTIAL_ID,
+                    rp_id=rp_id,
+                    credential_public_key=bytes_to_base64url(b"public-key"),
+                    sign_count=0,
+                )
+            )
+        ),
+    )
+    websocket = await _connect_user(hass, aiohttp_client, user, headers)
+
+    await websocket.send_json(
+        {"id": 1, "type": "auth/step_up/start", "handler": ["webauthn", None]}
+    )
+    response = await websocket.receive_json()
+
+    assert response["error"]["code"] == "step_up_unavailable"
