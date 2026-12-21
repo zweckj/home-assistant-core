@@ -15,6 +15,7 @@ from .const import (
     ERR_NOT_FOUND,
     ERR_NOT_SUPPORTED,
     ERR_SERVICE_VALIDATION_ERROR,
+    ERR_STEP_UP_REQUIRED,
     ERR_TEMPLATE_ERROR,
     ERR_TIMEOUT,
     ERR_UNAUTHORIZED,
@@ -27,6 +28,8 @@ from .const import (
 from .decorators import (
     async_response,
     require_admin,
+    require_step_up,
+    require_step_up_or_deprecate,
     websocket_command,
     ws_require_user,
 )
@@ -52,6 +55,7 @@ __all__ = [
     "ERR_NOT_FOUND",
     "ERR_NOT_SUPPORTED",
     "ERR_SERVICE_VALIDATION_ERROR",
+    "ERR_STEP_UP_REQUIRED",
     "ERR_TEMPLATE_ERROR",
     "ERR_TIMEOUT",
     "ERR_UNAUTHORIZED",
@@ -67,6 +71,8 @@ __all__ = [
     "error_message",
     "event_message",
     "require_admin",
+    "require_step_up",
+    "require_step_up_or_deprecate",
     "result_message",
     "websocket_command",
     "ws_require_user",
