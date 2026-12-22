@@ -49,6 +49,10 @@ class InvalidStepUpError(HomeAssistantError):
     """Raised when a signed in user could not be verified again."""
 
 
+class StepUpUnavailableError(HomeAssistantError):
+    """Raised when a provider cannot verify this user again from this connection."""
+
+
 class StepUpAttemptsExceededError(InvalidStepUpError):
     """Raised when a user tried to verify themselves again too often."""
 
@@ -89,6 +93,11 @@ class AuthProvider:
         """Return whether the provider can re-verify an already signed in user."""
         return False
 
+    @property
+    def support_multiple_credentials(self) -> bool:
+        """Return whether a user can have several credentials of this provider."""
+        return False
+
     async def async_credentials(self) -> list[Credentials]:
         """Return all credentials of this provider."""
         users = await self.store.async_get_users()
@@ -103,7 +112,7 @@ class AuthProvider:
         ]
 
     @callback
-    def async_create_credentials(self, data: dict[str, str]) -> Credentials:
+    def async_create_credentials(self, data: dict[str, Any]) -> Credentials:
         """Create credentials."""
         return Credentials(
             auth_provider_type=self.type, auth_provider_id=self.id, data=data
@@ -150,10 +159,22 @@ class AuthProvider:
         """
         raise NotImplementedError
 
+    @callback
+    def async_can_step_up(self, user: User, context: AuthFlowContext) -> bool:
+        """Return if the user can step up with this provider from the context.
+
+        Only decides what the user is offered. The context comes from the client,
+        so it must not decide whether a step up is needed.
+        """
+        return True
+
     async def async_start_step_up(
         self, user: User, context: AuthFlowContext | None
     ) -> dict[str, Any]:
-        """Return the data the client needs to build a step up proof."""
+        """Return the data the client needs to build a step up proof.
+
+        Raises StepUpUnavailableError if the user can't step up from this context.
+        """
         raise NotImplementedError
 
     async def async_verify_step_up(

@@ -1,0 +1,125 @@
+# serializer version: 1
+# name: test_passkey_signs_in_and_steps_up[login_options]
+  dict({
+    'allowCredentials': list([
+    ]),
+    'rpId': 'ha.example.com',
+    'timeout': 300000,
+    'userVerification': 'required',
+  })
+# ---
+# name: test_passkey_signs_in_and_steps_up[step_up_options]
+  dict({
+    'allowCredentials': list([
+      dict({
+        'id': 'Y3JlZGVudGlhbC0x',
+        'type': 'public-key',
+      }),
+    ]),
+    'rpId': 'ha.example.com',
+    'timeout': 300000,
+    'userVerification': 'required',
+  })
+# ---
+# name: test_register_and_list[default-name]
+  dict({
+    'attestation': 'none',
+    'authenticatorSelection': dict({
+      'requireResidentKey': True,
+      'residentKey': 'required',
+      'userVerification': 'required',
+    }),
+    'excludeCredentials': list([
+    ]),
+    'pubKeyCredParams': list([
+      dict({
+        'alg': -8,
+        'type': 'public-key',
+      }),
+      dict({
+        'alg': -7,
+        'type': 'public-key',
+      }),
+      dict({
+        'alg': -257,
+        'type': 'public-key',
+      }),
+    ]),
+    'rp': dict({
+      'id': 'ha.example.com',
+      'name': 'Home Assistant',
+    }),
+    'timeout': 300000,
+    'user': dict({
+      'displayName': 'Alice',
+      'name': 'Alice',
+    }),
+  })
+# ---
+# name: test_register_and_list[default-name].1
+  dict({
+    'credential_id': 'Y3JlZGVudGlhbC0x',
+    'credential_public_key': 'pQECAyYgASFYIDtWWozzNr2lcmPng-qoPJ21XNSkCAoCqU7rxM_rKahAIlggeKGNPouMgmKRiTUHjw09Ni-2VmEl8QGvQx3DPplZyrY',
+    'name': 'Passkey',
+    'rp_id': 'ha.example.com',
+    'sign_count': 0,
+  })
+# ---
+# name: test_register_and_list[named]
+  dict({
+    'attestation': 'none',
+    'authenticatorSelection': dict({
+      'requireResidentKey': True,
+      'residentKey': 'required',
+      'userVerification': 'required',
+    }),
+    'excludeCredentials': list([
+    ]),
+    'pubKeyCredParams': list([
+      dict({
+        'alg': -8,
+        'type': 'public-key',
+      }),
+      dict({
+        'alg': -7,
+        'type': 'public-key',
+      }),
+      dict({
+        'alg': -257,
+        'type': 'public-key',
+      }),
+    ]),
+    'rp': dict({
+      'id': 'ha.example.com',
+      'name': 'Home Assistant',
+    }),
+    'timeout': 300000,
+    'user': dict({
+      'displayName': 'Alice',
+      'name': 'Alice',
+    }),
+  })
+# ---
+# name: test_register_and_list[named].1
+  dict({
+    'credential_id': 'Y3JlZGVudGlhbC0x',
+    'credential_public_key': 'pQECAyYgASFYIDtWWozzNr2lcmPng-qoPJ21XNSkCAoCqU7rxM_rKahAIlggeKGNPouMgmKRiTUHjw09Ni-2VmEl8QGvQx3DPplZyrY',
+    'name': 'Laptop',
+    'rp_id': 'ha.example.com',
+    'sign_count': 0,
+  })
+# ---
+# name: test_registered_passkeys_survive_reload
+  dict({
+    'id': 7,
+    'result': list([
+      dict({
+        'credential_id': 'Y3JlZGVudGlhbC0x',
+        'name': 'Renamed passkey',
+        'rp_id': 'ha.example.com',
+      }),
+    ]),
+    'success': True,
+    'type': 'result',
+  })
+# ---

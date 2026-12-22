@@ -153,6 +153,7 @@ from homeassistant.auth.providers import (
     AuthProvider,
     InvalidStepUpError,
     StepUpAttemptsExceededError,
+    StepUpUnavailableError,
 )
 from homeassistant.components import websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
@@ -741,10 +742,14 @@ async def websocket_start_step_up(
     if (provider := _async_step_up_provider(hass, connection, msg)) is None:
         return
 
-    connection.send_result(
-        msg["id"],
-        await provider.async_start_step_up(connection.user, AuthFlowContext()),
-    )
+    try:
+        data = await provider.async_start_step_up(
+            connection.user, AuthFlowContext(origin=connection.origin)
+        )
+    except StepUpUnavailableError as err:
+        connection.send_error(msg["id"], "step_up_unavailable", str(err))
+        return
+    connection.send_result(msg["id"], data)
 
 
 @websocket_api.websocket_command(
@@ -765,7 +770,10 @@ async def websocket_step_up(
 
     try:
         await hass.auth.async_step_up(
-            connection.refresh_token_id, provider, msg["data"], AuthFlowContext()
+            connection.refresh_token_id,
+            provider,
+            msg["data"],
+            AuthFlowContext(origin=connection.origin),
         )
     except StepUpAttemptsExceededError as err:
         connection.send_error(msg["id"], "too_many_attempts", str(err))
@@ -787,6 +795,7 @@ def websocket_step_up_status(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Return until when the session may make sensitive changes, and how to step up."""
+    context = AuthFlowContext(origin=connection.origin)
     connection.send_result(
         msg["id"],
         {
@@ -798,6 +807,7 @@ def websocket_step_up_status(
                 for provider in hass.auth.async_get_session_step_up_providers(
                     connection.refresh_token_id
                 )
+                if provider.async_can_step_up(connection.user, context)
             ],
         },
     )

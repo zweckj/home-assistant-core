@@ -66,6 +66,7 @@ class ActiveConnection:
         "hass",
         "last_id",
         "logger",
+        "origin",
         "refresh_token_id",
         "remote",
         "subscriptions",
@@ -82,6 +83,7 @@ class ActiveConnection:
         refresh_token: RefreshToken | None,
         remote: str | None,
         cancel_ws: Callable[[], None] | None = None,
+        origin: str | None = None,
     ) -> None:
         """Initialize an active connection."""
         self._cancel_ws = cancel_ws
@@ -94,6 +96,7 @@ class ActiveConnection:
         self.user = user
         self.refresh_token_id = refresh_token.id if refresh_token else None
         self.remote = remote
+        self.origin = origin
         self.subscriptions: dict[Hashable, Callable[[], Any]] = {}
         self.last_id = 0
         self.can_coalesce = False

@@ -81,16 +81,10 @@ def is_hass_url(hass: HomeAssistant, url: str) -> bool:
             )
         )
 
-    def cloud_urls() -> list[str]:
-        try:
-            return _get_cloud_urls(hass)
-        except NoURLAvailableError:
-            return []
-
     potential_bases: list[str | None] = [
         hass.config.internal_url,
         hass.config.external_url,
-        *cloud_urls(),
+        *get_cloud_urls(hass),
         host_ip(),
         get_supervisor_network_url(hass, allow_ssl=True),
     ]
@@ -358,6 +352,14 @@ def _get_cloud_urls(hass: HomeAssistant) -> list[str]:
         return async_remote_ui_urls(hass)
     except CloudNotAvailable as err:
         raise NoURLAvailableError from err
+
+
+def get_cloud_urls(hass: HomeAssistant) -> list[str]:
+    """Return every Home Assistant Cloud URL this instance is served on."""
+    try:
+        return _get_cloud_urls(hass)
+    except NoURLAvailableError:
+        return []
 
 
 def _get_cloud_url(hass: HomeAssistant, require_current_request: bool = False) -> str:
