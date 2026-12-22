@@ -2,29 +2,34 @@
 
 import asyncio
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import logging
 import secrets
-from typing import Any, override
+import time
+from typing import TYPE_CHECKING, Any, cast, override
 from weakref import WeakValueDictionary
 
 from aiooidc.rp import (
     OidcError,
+    OidcInvalidGrantError,
+    OidcSubjectChangedError,
     OidcTransientError,
     ProviderMetadata,
-    RelyingParty,
-    discover,
+    TokenResponse,
     generate_code_verifier,
 )
 import probatio
 
 from homeassistant.const import CONF_ID
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
 
 from ... import InvalidAuthError, LastLoginMethodError
+from ...const import GROUP_ID_ADMIN, GROUP_ID_USER
 from ...models import (
+    TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN,
     AuthFlowContext,
     AuthFlowResult,
     Credentials,
@@ -33,26 +38,48 @@ from ...models import (
     UserMeta,
 )
 from .. import AUTH_PROVIDER_SCHEMA, AUTH_PROVIDERS, AuthProvider, LoginFlow
-from .const import CONF_ISSUER, CONF_SUBJECT, PROVIDER_TYPE
+from .client import (
+    IdentityClient,
+    OidcClient,
+    OidcSignInError,
+    async_discover,
+    claim_as_str,
+)
+from .const import (
+    CONF_ISSUER,
+    CONF_SUBJECT,
+    DEFAULT_REVALIDATE_INTERVAL,
+    GROUPS_CLAIM,
+    PROVIDER_TYPE,
+    REVALIDATE_CHECK_INTERVAL,
+    UNCLAIMED_SESSION_TIMEOUT,
+)
 from .spec import (
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderError,
     OpenIDConnect,
+    ProtocolSpec,
     trust_key,
     validate_identity_provider,
 )
-from .store import IdentityProviderRecord, OidcStore
+from .store import IdentityProviderRecord, OidcSession, OidcStore
 
 _LOGGER = logging.getLogger(__name__)
 
 CONF_ACCOUNT_NAME = "account_name"
 
+# What aiooidc compares a refreshed ID token with; the rest is not stored.
+_REFRESH_CHECKED_CLAIMS = ("iss", "sub", "aud", "azp", "auth_time", "nonce")
+
 __all__ = [
+    "AccountPolicy",
     "IdentityProvider",
     "IdentityProviderError",
     "OidcAuthProvider",
     "OidcIdentityProvider",
     "OpenIDConnect",
+    "ProtocolSpec",
     "ProviderMetadata",
     "async_discover_identity_provider",
     "async_get_provider",
@@ -79,31 +106,49 @@ def async_get_provider(hass: HomeAssistant) -> OidcAuthProvider | None:
     return provider if isinstance(provider, OidcAuthProvider) else None
 
 
-def _claim_as_str(value: Any) -> str | None:
-    """Return a claim that has to be a string."""
-    return value if isinstance(value, str) else None
+def _claim_as_list(value: Any) -> list[str]:
+    """Return a claim that may be a list or a space separated string."""
+    if isinstance(value, str):
+        return value.split()
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
 
 
-def _build_client(hass: HomeAssistant, spec: IdentityProvider) -> RelyingParty:
+def _grants_admin(spec: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
+    """Return if the group memberships grant administrator access."""
+    return bool(spec.admin_group) and spec.admin_group in _claim_as_list(
+        claims.get(GROUPS_CLAIM)
+    )
+
+
+def _needs_userinfo(spec: OpenIDConnect, claims: Mapping[str, Any]) -> bool:
+    """Return if a claim needed to create an account is missing."""
+    return any(
+        claim not in claims for claim in (spec.username_claim, spec.display_name_claim)
+    )
+
+
+def _build_client(hass: HomeAssistant, spec: IdentityProvider) -> IdentityClient:
     """Return the protocol client for a validated spec."""
     try:
-        return RelyingParty(
-            issuer=spec.protocol.issuer,
-            client_id=spec.client_id,
-            client_secret=spec.client_secret,
-            scopes=spec.protocol.scopes,
-            session=async_get_clientsession(hass),
-        )
-    except OidcError as err:
+        return spec.protocol.create_client(hass, spec)
+    except (ValueError, OidcError) as err:
         raise IdentityProviderError("invalid_spec", str(err)) from err
 
 
-async def _async_revoke(client: RelyingParty, token: str) -> None:
-    """Ask the identity provider to revoke a token, ignoring failures."""
-    try:
-        await client.revoke(token)
-    except OidcError as err:
-        _LOGGER.debug("Could not revoke token at the identity provider: %s", err)
+def _revoke_refresh_tokens(
+    hass: HomeAssistant, client: IdentityClient | None, sessions: list[OidcSession]
+) -> None:
+    """Revoke the external refresh tokens of ended sessions in the background."""
+    if client is None:
+        return
+    for session in sessions:
+        if session.refresh_token is not None:
+            hass.async_create_task(
+                client.async_revoke_token(session.refresh_token),
+                "Revoke ended OIDC session",
+            )
 
 
 @contextmanager
@@ -118,11 +163,13 @@ def _discovery_errors() -> Iterator[None]:
 
 
 async def async_discover_identity_provider(
-    hass: HomeAssistant, discovery_url: str
+    hass: HomeAssistant, discovery_url: str, *, allow_insecure_transport: bool = False
 ) -> ProviderMetadata:
     """Fetch and validate an OpenID Connect discovery document."""
     with _discovery_errors():
-        return await discover(discovery_url, session=async_get_clientsession(hass))
+        return await async_discover(
+            hass, discovery_url, allow_insecure_transport=allow_insecure_transport
+        )
 
 
 async def async_validate_identity_provider(
@@ -132,7 +179,7 @@ async def async_validate_identity_provider(
     validated = validate_identity_provider(spec)
     client = _build_client(hass, validated)
     with _discovery_errors():
-        await client.metadata()
+        await client.async_check()
     return validated
 
 
@@ -149,6 +196,7 @@ class OidcAuthProvider(AuthProvider):
         self._init_lock = asyncio.Lock()
         self.config_lock = asyncio.Lock()
         self._children: dict[str, OidcIdentityProvider] = {}
+        self._unsub_revalidate: CALLBACK_TYPE | None = None
 
     @property
     @override
@@ -177,16 +225,27 @@ class OidcAuthProvider(AuthProvider):
 
     @override
     async def async_initialize(self) -> None:
-        """Load the stored registry and create a dormant child per record."""
+        """Load the stored registry and start deadline enforcement."""
         async with self._init_lock:
             if self.data is not None:
                 return
 
             data = OidcStore(self.hass)
             await data.async_load()
+            credential_subjects = {
+                credentials.id: credentials.data.get(CONF_SUBJECT)
+                for user in await self.store.async_get_users()
+                for credentials in user.credentials
+                if credentials.auth_provider_type == PROVIDER_TYPE
+            }
+            for credential_id, session in list(data.sessions.items()):
+                if credential_subjects.get(credential_id) != session.subject:
+                    data.async_remove_session(credential_id)
             self.data = data
             for record in data.records.values():
                 self._async_child_for_record(record)
+
+        self.async_schedule_revalidation()
 
     async def async_get_data(self) -> OidcStore:
         """Return the data store, loading it if needed."""
@@ -194,6 +253,22 @@ class OidcAuthProvider(AuthProvider):
             await self.async_initialize()
             assert self.data is not None
         return self.data
+
+    @callback
+    def async_schedule_revalidation(self) -> None:
+        """Run the revalidation timer only while sessions need deadlines."""
+        should_run = bool(self.data and self.data.sessions)
+        if should_run and self._unsub_revalidate is None:
+            self._unsub_revalidate = async_track_time_interval(
+                self.hass,
+                self._async_revalidate_sessions,
+                REVALIDATE_CHECK_INTERVAL,
+                name="OIDC session revalidation",
+                cancel_on_shutdown=True,
+            )
+        elif not should_run and self._unsub_revalidate is not None:
+            self._unsub_revalidate()
+            self._unsub_revalidate = None
 
     @callback
     def _async_child_for_record(
@@ -230,27 +305,51 @@ class OidcAuthProvider(AuthProvider):
             record = data.records.get(idp_id)
             if record is not None and record.trust_key != key:
                 await self.async_end_identity_provider_sessions(idp_id)
-            record = IdentityProviderRecord(idp_id=idp_id, domain=domain, trust_key=key)
+            record = IdentityProviderRecord(
+                idp_id=idp_id, domain=domain, accounts=validated.accounts, trust_key=key
+            )
             data.async_set_record(record)
             child = self._async_child_for_record(record)
             child.async_activate(
                 title=title, spec=validated, record=record, client=client
             )
 
+        self.async_schedule_revalidation()
+
     @callback
     def async_suspend_identity_provider(self, idp_id: str) -> None:
         """Suspend an unloaded or failed identity provider entry."""
         if child := self._children.get(idp_id):
             child.async_suspend()
+        self.async_schedule_revalidation()
 
     async def async_end_identity_provider_sessions(self, idp_id: str) -> None:
-        """End Home Assistant sessions signed in through an identity provider."""
-        if (child := self._children.get(idp_id)) is None:
-            return
-        for credentials in await child.async_credentials():
-            await self.hass.auth.async_remove_refresh_tokens_for_credentials(
-                credentials
-            )
+        """End Home Assistant sessions derived from an identity provider."""
+        child = self._children.get(idp_id)
+        await self._async_end_identity_provider_sessions(
+            idp_id, child.revocation_client if child else None
+        )
+
+    async def _async_end_identity_provider_sessions(
+        self, idp_id: str, client: IdentityClient | None
+    ) -> None:
+        """End sessions of an identity provider, revoking with the given client."""
+        data = await self.async_get_data()
+        child = self._children.get(idp_id)
+        async with child.session_lock if child else nullcontext():
+            sessions = [
+                session
+                for session in data.sessions.values()
+                if session.idp_id == idp_id
+            ]
+            await self.async_end_sessions(sessions)
+            if child:
+                for credentials in await child.async_credentials():
+                    await self.hass.auth.async_remove_refresh_tokens_for_credentials(
+                        credentials
+                    )
+        _revoke_refresh_tokens(self.hass, client, sessions)
+        self.async_schedule_revalidation()
 
     async def async_remove_identity_provider(self, idp_id: str) -> list[User]:
         """Remove an identity provider and its credentials."""
@@ -259,6 +358,7 @@ class OidcAuthProvider(AuthProvider):
         async with self.config_lock:
             # Suspending first makes logins still in flight abort.
             child = self._children.get(idp_id)
+            client = child.revocation_client if child else None
             if child is not None:
                 child.async_suspend()
         if child is not None:
@@ -272,7 +372,7 @@ class OidcAuthProvider(AuthProvider):
                 if not self.hass.auth.async_has_other_login_method(user, *owned):
                     removed_users.append(user)
 
-            await self.async_end_identity_provider_sessions(idp_id)
+            await self._async_end_identity_provider_sessions(idp_id, client)
             for owned in credentials_by_user.values():
                 for credential in owned:
                     # The owner keeps their last login, though it can't sign in
@@ -282,7 +382,108 @@ class OidcAuthProvider(AuthProvider):
 
         data.async_remove_record(idp_id)
         self._children.pop(idp_id, None)
+        self.async_schedule_revalidation()
         return removed_users
+
+    async def _async_revalidate_sessions(self, now: datetime) -> None:
+        """Enforce deadlines and refresh active OIDC sessions."""
+        if self.data is None:
+            return
+        await self._async_expire_sessions()
+        for idp in list(self._children.values()):
+            await idp.async_drop_unclaimed_sessions()
+
+        timestamp = now.timestamp()
+        # One slow or failing identity provider must not hold up the others.
+        children = [child for child in self._children.values() if child.active]
+        results = await asyncio.gather(
+            *(
+                child.async_revalidate_due_sessions(self.data, timestamp)
+                for child in children
+            ),
+            return_exceptions=True,
+        )
+        for child, result in zip(children, results, strict=True):
+            if isinstance(result, Exception):
+                _LOGGER.error(
+                    "Error revalidating the sessions of %s",
+                    child.name,
+                    exc_info=result,
+                )
+            elif isinstance(result, BaseException):
+                raise result
+        self.async_schedule_revalidation()
+
+    async def _async_expire_sessions(self) -> None:
+        """End every session whose deadline has passed, without network I/O."""
+        assert self.data is not None
+        now = time.time()
+        expired = [
+            session
+            for session in self.data.sessions.values()
+            if now >= session.revalidate_after
+        ]
+        if expired:
+            _LOGGER.info(
+                "Ending %s OIDC session(s) that reached their deadline", len(expired)
+            )
+            await self.async_end_sessions(expired)
+            self._async_revoke_ended_sessions(expired)
+
+    @callback
+    def _async_revoke_ended_sessions(self, sessions: list[OidcSession]) -> None:
+        """Revoke ended sessions with the last client of their identity provider."""
+        for session in sessions:
+            child = self._children.get(session.idp_id)
+            _revoke_refresh_tokens(
+                self.hass, child.revocation_client if child else None, [session]
+            )
+
+    async def async_end_sessions(self, sessions: list[OidcSession]) -> None:
+        """Drop sessions and every Home Assistant token that depends on them."""
+        data = await self.async_get_data()
+        credential_ids = {session.credential_id for session in sessions}
+        admin_credential_ids = {
+            session.credential_id for session in sessions if session.is_admin
+        }
+        for credential_id in credential_ids:
+            data.async_remove_session(credential_id)
+
+        for child in self._children.values():
+            for credentials in await child.async_credentials():
+                if credentials.id in credential_ids:
+                    await self.hass.auth.async_remove_refresh_tokens_for_credentials(
+                        credentials
+                    )
+
+        for user in await self.store.async_get_users():
+            user_credential_ids = {credentials.id for credentials in user.credentials}
+            group_ids = {group.id for group in user.groups}
+            if (
+                user.is_owner
+                or GROUP_ID_ADMIN not in group_ids
+                or not user_credential_ids & admin_credential_ids
+                or any(
+                    session.is_admin
+                    for credential_id in user_credential_ids
+                    if (session := data.sessions.get(credential_id)) is not None
+                )
+            ):
+                continue
+
+            group_ids.remove(GROUP_ID_ADMIN)
+            await self.hass.auth.async_update_user(
+                user, group_ids=sorted(group_ids or {GROUP_ID_USER})
+            )
+
+
+@dataclass(slots=True, kw_only=True)
+class _Unclaimed:
+    """New credentials holding a session, until a user is created for them."""
+
+    credentials: Credentials
+    deadline: float
+    name: str | None
 
 
 class OidcIdentityProvider(AuthProvider):
@@ -299,11 +500,20 @@ class OidcIdentityProvider(AuthProvider):
         self.record = record
         self._title: str | None = None
         self._spec: IdentityProvider | None = None
-        self._client: RelyingParty | None = None
+        self._client: IdentityClient | None = None
+        # The last active client, kept after suspension to revoke tokens.
+        self.revocation_client: IdentityClient | None = None
         self.generation = 0
         self._pending_credentials: WeakValueDictionary[tuple[str, str], Credentials] = (
             WeakValueDictionary()
         )
+        # New credentials holding a session, by credential ID.
+        self._unclaimed: dict[str, _Unclaimed] = {}
+        # Held for a whole pass, so a slow identity provider can't refresh a
+        # session twice and burn a rotating refresh token. Only passes take it.
+        self._pass_lock = asyncio.Lock()
+        # Held only while sessions change, never across network I/O.
+        self.session_lock = asyncio.Lock()
 
     @property
     def active(self) -> bool:
@@ -336,19 +546,20 @@ class OidcIdentityProvider(AuthProvider):
         title: str,
         spec: IdentityProvider,
         record: IdentityProviderRecord,
-        client: RelyingParty,
+        client: IdentityClient,
     ) -> None:
         """Activate the child with a runtime spec."""
         self.record = record
         self._title = title
         self._spec = spec
         self._client = client
+        self.revocation_client = client
         self.generation += 1
         self._pending_credentials.clear()
 
     @callback
     def async_suspend(self) -> None:
-        """Make the child dormant."""
+        """Make the child dormant while keeping its client for token revocation."""
         self._spec = None
         self._client = None
         self.generation += 1
@@ -364,13 +575,14 @@ class OidcIdentityProvider(AuthProvider):
     @override
     def async_is_fallback_login(self, credentials: Credentials) -> bool:
         """Return if these credentials are usable as a fallback login."""
+        # Credentials of an issuer the provider was moved away from can't sign in.
         return (
-            self._client is not None
-            and credentials.data.get(CONF_ISSUER) == self._client.issuer
+            self.active
+            and credentials.data.get(CONF_ISSUER) == self.async_client().issuer
         )
 
     @callback
-    def async_client(self) -> RelyingParty:
+    def async_client(self) -> IdentityClient:
         """Return the protocol client of the active identity provider."""
         if self._client is None:
             raise OidcError("The identity provider is dormant")
@@ -418,22 +630,295 @@ class OidcIdentityProvider(AuthProvider):
     async def async_user_meta_for_credentials(
         self, credentials: Credentials
     ) -> UserMeta:
-        """Refuse to create users, identities may only be linked."""
-        raise InvalidAuthError("The identity provider may only link users")
+        """Return metadata for a user we are about to create."""
+        if self.record.accounts is AccountPolicy.LINK:
+            raise InvalidAuthError("The identity provider may only link users")
+
+        data = await self.root.async_get_data()
+        session = data.sessions.get(credentials.id)
+        if (
+            session is None
+            or (unclaimed := self._unclaimed.get(credentials.id)) is None
+        ):
+            raise InvalidAuthError("Sign in with the identity provider again")
+
+        return UserMeta(
+            name=unclaimed.name or credentials.data.get(CONF_SUBJECT),
+            is_active=True,
+            group=GROUP_ID_ADMIN if session.is_admin else GROUP_ID_USER,
+            local_only=False,
+        )
 
     @override
     async def async_will_remove_credentials(self, credentials: Credentials) -> None:
-        """End the sessions of credentials that are removed."""
+        """Drop provider state and tokens when credentials are removed."""
+        await self._async_remove_credentials_session(credentials)
         await self.hass.auth.async_remove_refresh_tokens_for_credentials(credentials)
+
+    async def _async_remove_credentials_session(self, credentials: Credentials) -> None:
+        """Drop and revoke the session for a credential."""
+        async with self.root.config_lock, self.session_lock:
+            data = await self.root.async_get_data()
+            if (session := data.sessions.get(credentials.id)) is None:
+                return
+            client = self.revocation_client
+            await self.root.async_end_sessions([session])
+        _revoke_refresh_tokens(self.hass, client, [session])
 
     @callback
     @override
     def async_validate_refresh_token(
         self, refresh_token: RefreshToken, remote_ip: str | None = None
     ) -> None:
-        """Refuse a code minted before suspension as the start of a new session."""
+        """Reject a refresh token once the identity provider must be consulted."""
+        if refresh_token.token_type == TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN:
+            # Long lived tokens opt out of revalidation and are revoked by hand.
+            return
+        # A code minted before suspension must not start a fresh HA session.
         if refresh_token.last_used_at is None and not self.active:
             raise InvalidAuthError("Sign in with the identity provider again")
+        if (
+            self.record.accounts is AccountPolicy.LINK
+            or (credential := refresh_token.credential) is None
+        ):
+            return
+
+        data = self.root.data
+        # A child only exists once the root loaded its store.
+        if TYPE_CHECKING:
+            assert data is not None
+        if (
+            session := data.sessions.get(credential.id)
+        ) is None or session.idp_id != self.id:
+            raise InvalidAuthError("Sign in with the identity provider again")
+        if time.time() >= session.revalidate_after:
+            raise InvalidAuthError(
+                "The identity provider has to confirm this session again"
+            )
+
+    async def _async_record_session(
+        self,
+        *,
+        credential_id: str,
+        claims: Mapping[str, Any],
+        tokens: TokenResponse,
+    ) -> str | None:
+        """Store a session while the caller holds the session lock."""
+        spec = self.spec
+        protocol = cast(OpenIDConnect, spec.protocol)
+        data = await self.root.async_get_data()
+        previous = data.sessions.get(credential_id)
+        replaced = previous.refresh_token if previous is not None else None
+        interval = spec.revalidate_interval or timedelta(
+            seconds=DEFAULT_REVALIDATE_INTERVAL
+        )
+
+        session = OidcSession(
+            credential_id=credential_id,
+            idp_id=cast(str, self.id),
+            id_token_claims={
+                name: claims[name] for name in _REFRESH_CHECKED_CLAIMS if name in claims
+            },
+            refresh_token=tokens.refresh_token,
+            is_admin=_grants_admin(protocol, claims),
+        )
+        session.mark_validated(interval.total_seconds())
+        data.async_set_session(session)
+        self.root.async_schedule_revalidation()
+        return replaced if replaced != tokens.refresh_token else None
+
+    async def async_complete_login(
+        self,
+        credentials: Credentials,
+        claims: Mapping[str, Any],
+        tokens: TokenResponse,
+        *,
+        profile_claims: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Apply identity claims and commit a session atomically."""
+        async with self.session_lock:
+            if not credentials.is_new:
+                user = await self.hass.auth.async_get_user_by_credentials(credentials)
+                if user is None:
+                    raise InvalidAuthError("OIDC credentials were removed")
+                session = (await self.root.async_get_data()).sessions.get(
+                    credentials.id
+                )
+                await self._async_apply_admin_grant(
+                    user,
+                    granted_by_provider=session is not None and session.is_admin,
+                    grants_admin=_grants_admin(
+                        cast(OpenIDConnect, self.spec.protocol), claims
+                    ),
+                )
+            replaced = await self._async_record_session(
+                credential_id=credentials.id, claims=claims, tokens=tokens
+            )
+
+        if credentials.is_new:
+            protocol = cast(OpenIDConnect, self.spec.protocol)
+            if profile_claims is None:
+                profile_claims = claims
+            # Only read to name the user the credentials are about to create.
+            self._unclaimed[credentials.id] = _Unclaimed(
+                credentials=credentials,
+                deadline=time.time() + UNCLAIMED_SESSION_TIMEOUT.total_seconds(),
+                name=claim_as_str(profile_claims.get(protocol.display_name_claim))
+                or claim_as_str(profile_claims.get(protocol.username_claim)),
+            )
+        return replaced
+
+    async def async_drop_unclaimed_sessions(self) -> None:
+        """Drop sessions of logins whose authorization code was never used."""
+        now = time.time()
+        for credential_id, unclaimed in list(self._unclaimed.items()):
+            still_unclaimed = unclaimed.credentials.is_new
+            if still_unclaimed and now < unclaimed.deadline:
+                continue
+            del self._unclaimed[credential_id]
+            if still_unclaimed:
+                await self._async_remove_credentials_session(unclaimed.credentials)
+
+    async def _async_user_for_credential(self, credential_id: str) -> User | None:
+        """Return the user a credential belongs to."""
+        for user in await self.store.async_get_users():
+            if any(credentials.id == credential_id for credentials in user.credentials):
+                return user
+        return None
+
+    async def _async_apply_admin_grant(
+        self,
+        user: User | None,
+        *,
+        granted_by_provider: bool,
+        grants_admin: bool,
+    ) -> None:
+        """Line a user's groups up with what the identity provider grants."""
+        if user is None or user.is_owner:
+            return
+
+        group_ids = {group.id for group in user.groups}
+        is_admin = GROUP_ID_ADMIN in group_ids
+        if grants_admin and not is_admin:
+            group_ids.add(GROUP_ID_ADMIN)
+        elif is_admin and not grants_admin and granted_by_provider:
+            group_ids.discard(GROUP_ID_ADMIN)
+            group_ids = group_ids or {GROUP_ID_USER}
+        else:
+            return
+        await self.hass.auth.async_update_user(user, group_ids=sorted(group_ids))
+
+    @callback
+    def _async_session_is_current(self, data: OidcStore, session: OidcSession) -> bool:
+        """Return if the store still holds this exact session object."""
+        return data.sessions.get(session.credential_id) is session
+
+    async def async_revalidate_due_sessions(
+        self, data: OidcStore, timestamp: float
+    ) -> None:
+        """Refresh the sessions that are due, ending those the provider refuses."""
+        if self._pass_lock.locked():
+            _LOGGER.debug(
+                "Previous revalidation pass of %s is still running", self.name
+            )
+            return
+        async with self._pass_lock:
+            expired = [
+                session
+                for session in list(data.sessions.values())
+                if session.idp_id == self.id
+                and timestamp >= session.refresh_after
+                and await self.async_revalidate_session(data, session)
+            ]
+            if not expired:
+                return
+            async with self.session_lock:
+                # A login may have replaced a session while it was refreshed.
+                ended = [
+                    session
+                    for session in expired
+                    if self._async_session_is_current(data, session)
+                ]
+                await self.root.async_end_sessions(ended)
+        _revoke_refresh_tokens(self.hass, self.revocation_client, ended)
+
+    async def async_revalidate_session(
+        self, data: OidcStore, session: OidcSession
+    ) -> bool:
+        """Ask the identity provider about a session; return if it must end."""
+        if session.refresh_token is None:
+            return time.time() >= session.revalidate_after
+
+        # One snapshot, so a reconfiguration midway cannot mix settings.
+        spec = self.spec
+        protocol = cast(OpenIDConnect, spec.protocol)
+        client = cast(OidcClient, self.async_client())
+        try:
+            tokens = await client.async_refresh_token(session.refresh_token)
+        except OidcInvalidGrantError:
+            _LOGGER.info("Identity provider revoked an OIDC session, signing it out")
+            return True
+        except OidcTransientError as err:
+            _LOGGER.debug("Could not revalidate OIDC session yet: %s", err)
+            return time.time() >= session.revalidate_after
+        except OidcError as err:
+            _LOGGER.warning("Error revalidating OIDC session: %s", err)
+            return time.time() >= session.revalidate_after
+
+        async with self.session_lock:
+            if not self._async_session_is_current(data, session):
+                return False
+            if tokens.refresh_token:
+                session.refresh_token = tokens.refresh_token
+                data.async_set_session(session)
+
+        claims: dict[str, Any] | None = None
+        if tokens.id_token is not None:
+            try:
+                claims = await client.async_verify_refreshed_id_token(
+                    tokens.id_token,
+                    original_claims=session.id_token_claims,
+                    access_token=tokens.access_token,
+                )
+            except OidcSubjectChangedError:
+                _LOGGER.warning("Refreshed ID token no longer matches the OIDC session")
+                return True
+            except OidcTransientError as err:
+                _LOGGER.debug("Could not verify the refreshed ID token yet: %s", err)
+                return time.time() >= session.revalidate_after
+            except OidcError as err:
+                _LOGGER.warning("Refreshed ID token rejected: %s", err)
+                return time.time() >= session.revalidate_after
+
+        async with self.session_lock:
+            if not self._async_session_is_current(data, session):
+                return False
+            if claims is not None:
+                await self._async_apply_refreshed_groups(protocol, session, claims)
+            interval = spec.revalidate_interval or timedelta(
+                seconds=DEFAULT_REVALIDATE_INTERVAL
+            )
+            session.mark_validated(interval.total_seconds())
+            data.async_set_session(session)
+        return False
+
+    async def _async_apply_refreshed_groups(
+        self,
+        protocol: OpenIDConnect,
+        session: OidcSession,
+        claims: Mapping[str, Any],
+    ) -> None:
+        """Apply group memberships a refreshed ID token states."""
+        if GROUPS_CLAIM not in claims:
+            return
+        grants_admin = _grants_admin(protocol, claims)
+        await self._async_apply_admin_grant(
+            await self._async_user_for_credential(session.credential_id),
+            granted_by_provider=session.is_admin,
+            grants_admin=grants_admin,
+        )
+        # The caller stores the session.
+        session.is_admin = grants_admin
 
 
 class OidcRootLoginFlow(LoginFlow[OidcAuthProvider]):
@@ -453,8 +938,7 @@ class _Attempt:
 
     redirect_uri: str
     generation: int
-    client: RelyingParty
-    protocol: OpenIDConnect
+    client: IdentityClient
 
 
 class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
@@ -488,7 +972,10 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             return self.async_abort(
                 reason=self.context.get("login_callback_error", "no_url_available")
             )
-        if not self.context.get("login_callback_private"):
+        if not (
+            self.context.get("login_callback_private")
+            or provider.spec.allow_insecure_transport
+        ):
             _LOGGER.error("Refusing a sign-in through %s, use HTTPS", redirect_uri)
             return self.async_abort(reason="insecure_transport")
         # Captured together, before any await, so the finish step can tell
@@ -497,11 +984,11 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             redirect_uri=redirect_uri,
             generation=provider.generation,
             client=provider.async_client(),
-            protocol=provider.spec.protocol,
         )
+        client = attempt.client
         state = self._auth_manager.login_flow.async_encode_external_state(self.flow_id)
         try:
-            url = await attempt.client.authorization_url(
+            url = await client.async_authorize_url(
                 redirect_uri=redirect_uri,
                 state=state,
                 nonce=self._nonce,
@@ -538,13 +1025,13 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
         client = attempt.client
 
         try:
-            await client.verify_authorization_response_issuer(self._iss)
+            await client.async_verify_authorization_issuer(self._iss)
         except OidcError as err:
             _LOGGER.error("Refusing the authorization response: %s", err)
             return self.async_abort(reason="authorize_failed")
 
         try:
-            tokens = await client.exchange_code(
+            tokens = await client.async_exchange_code(
                 code=self._code,
                 redirect_uri=attempt.redirect_uri,
                 code_verifier=self._code_verifier,
@@ -553,34 +1040,89 @@ class OidcLoginFlow(LoginFlow[OidcIdentityProvider]):
             _LOGGER.error("Could not exchange the authorization code: %s", err)
             return self.async_abort(reason="token_request_failed")
 
+        keep_refresh_token = False
         try:
+            result, keep_refresh_token = await self._async_sign_in(
+                client, tokens, attempt.generation
+            )
+        finally:
+            # A refresh token is only kept for a session that was stored.
+            if not keep_refresh_token and tokens.refresh_token is not None:
+                await client.async_revoke_token(tokens.refresh_token)
+        return result
+
+    async def _async_sign_in(
+        self, client: IdentityClient, tokens: TokenResponse, generation: int
+    ) -> tuple[AuthFlowResult, bool]:
+        """Sign the identity in; return the result and if its refresh token is kept."""
+        provider = self._auth_provider
+        try:
+            identity = await client.async_identity(tokens, nonce=self._nonce)
+        except OidcSignInError as err:
+            _LOGGER.error("%s", err)
+            return self.async_abort(reason=err.reason), False
+
+        async with provider.root.config_lock:
+            if not provider.async_is_current(generation):
+                return self.async_abort(reason="configuration_changed"), False
+            credentials = await provider.async_get_or_create_credentials(
+                {CONF_ISSUER: client.issuer, CONF_SUBJECT: identity.subject}
+                | (
+                    {CONF_ACCOUNT_NAME: identity.account_name}
+                    if identity.account_name
+                    else {}
+                )
+            )
+            if (
+                credentials.is_new
+                and not self.context.get("link_user")
+                and provider.record.accounts is AccountPolicy.LINK
+            ):
+                return self.async_abort(reason="user_not_allowed"), False
+
+        if provider.record.accounts is AccountPolicy.LINK:
+            return await self.async_finish(credentials), False
+        # Only OpenID Connect may provision, so there are verified claims.
+        return await self._async_provision(
+            cast(OidcClient, client),
+            credentials,
+            cast(dict[str, Any], identity.claims),
+            tokens,
+            generation,
+        )
+
+    async def _async_provision(
+        self,
+        client: OidcClient,
+        credentials: Credentials,
+        claims: dict[str, Any],
+        tokens: TokenResponse,
+        generation: int,
+    ) -> tuple[AuthFlowResult, bool]:
+        """Store the session of a provisioning sign-in."""
+        provider = self._auth_provider
+        protocol = cast(OpenIDConnect, provider.spec.protocol)
+        # Fetched outside the guard, which every login waits for.
+        profile_claims = claims
+        if credentials.is_new and _needs_userinfo(protocol, claims):
             try:
-                claims = await client.verify_id_token(
-                    tokens.id_token,
-                    nonce=self._nonce,
-                    access_token=tokens.access_token,
+                profile_claims = await client.async_merge_userinfo(
+                    claims, tokens.access_token
                 )
             except OidcError as err:
-                _LOGGER.error("Rejected the ID token: %s", err)
-                return self.async_abort(reason="invalid_id_token")
+                _LOGGER.error("Could not read the userinfo endpoint: %s", err)
+                return self.async_abort(reason="userinfo_failed"), False
 
-            async with provider.root.config_lock:
-                if not provider.async_is_current(attempt.generation):
-                    return self.async_abort(reason="configuration_changed")
-                protocol = attempt.protocol
-                account_name = (
-                    _claim_as_str(claims.get(protocol.account_name_claim))
-                    if protocol.account_name_claim
-                    else None
+        async with provider.root.config_lock:
+            if not provider.async_is_current(generation):
+                return self.async_abort(reason="configuration_changed"), False
+            try:
+                replaced_refresh_token = await provider.async_complete_login(
+                    credentials, claims, tokens, profile_claims=profile_claims
                 )
-                credentials = await provider.async_get_or_create_credentials(
-                    {CONF_ISSUER: client.issuer, CONF_SUBJECT: claims["sub"]}
-                    | ({CONF_ACCOUNT_NAME: account_name} if account_name else {})
-                )
-                if credentials.is_new and not self.context.get("link_user"):
-                    return self.async_abort(reason="user_not_allowed")
-            return await self.async_finish(credentials)
-        finally:
-            # Nothing is kept that needs the identity provider again later.
-            if tokens.refresh_token is not None:
-                await _async_revoke(client, tokens.refresh_token)
+            except InvalidAuthError:
+                return self.async_abort(reason="authorize_failed"), False
+
+        if replaced_refresh_token is not None:
+            await client.async_revoke_token(replaced_refresh_token)
+        return await self.async_finish(credentials), True

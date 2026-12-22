@@ -1,6 +1,7 @@
 """Tests for the identity provider config flow base."""
 
 from collections.abc import Generator, Mapping
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -15,13 +16,18 @@ from pytest_homeassistant.common import (
     mock_platform,
 )
 
+from homeassistant import data_entry_flow
 from homeassistant.components.auth import (
+    ACCOUNT_OPTIONS,
+    AccountOptions,
+    AccountPolicy,
     IdentityProvider,
     IdentityProviderConfigFlow,
     IdentityProviderError,
     IdentityProviderFlowError,
     IdentityProviderSetup,
     OpenIDConnect,
+    account_options,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigFlowResult
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
@@ -34,6 +40,7 @@ CONF_SCOPES = "scopes"
 USER_INPUT = {CONF_CLIENT_ID: "client-id", CONF_CLIENT_SECRET: "client-secret"}
 PUBLIC_INPUT = {CONF_CLIENT_ID: "client-id", CONF_CLIENT_SECRET: ""}
 UPDATED_INPUT = {CONF_CLIENT_ID: "new-client-id", CONF_CLIENT_SECRET: "new-secret"}
+OPTIONS_INPUT = {CONF_SCOPES: "openid profile"}
 REDIRECT_URIS = "- `https://example.com/auth/login_callback`"
 
 DATA_SCHEMA = probatio.Schema(
@@ -41,6 +48,9 @@ DATA_SCHEMA = probatio.Schema(
         probatio.Required(CONF_CLIENT_ID): str,
         probatio.Optional(CONF_CLIENT_SECRET): str,
     }
+)
+OPTIONS_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_SCOPES, default="openid"): str}
 )
 
 
@@ -55,6 +65,57 @@ def _identity_provider(
             issuer=ISSUER, scopes=tuple(options.get(CONF_SCOPES, "openid").split())
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param({}, AccountOptions(accounts=AccountPolicy.LINK), id="default"),
+        pytest.param(
+            {"accounts": "link", "admin_group": "admins", "revalidate_interval": 60},
+            AccountOptions(accounts=AccountPolicy.LINK),
+            id="link-ignores-provisioning",
+        ),
+        pytest.param(
+            {"accounts": "provision"},
+            AccountOptions(
+                accounts=AccountPolicy.PROVISION,
+                revalidate_interval=timedelta(minutes=1440),
+            ),
+            id="provision-default",
+        ),
+        pytest.param(
+            {
+                "accounts": "provision",
+                "admin_group": "admins",
+                "revalidate_interval": 60,
+            },
+            AccountOptions(
+                accounts=AccountPolicy.PROVISION,
+                admin_group="admins",
+                revalidate_interval=timedelta(minutes=60),
+            ),
+            id="provision",
+        ),
+    ],
+)
+def test_account_options(options: dict[str, Any], expected: AccountOptions) -> None:
+    """Test the account options map onto the spec fields of their policy."""
+    assert account_options(options) == expected
+
+
+def test_account_options_form_follows_the_engine_bounds() -> None:
+    """Test the form offers the revalidation intervals the engine accepts."""
+    schema = probatio.Schema(ACCOUNT_OPTIONS)
+
+    assert schema({"revalidate_interval": 5.0}) == {
+        "accounts": "link",
+        "revalidate_interval": 5,
+    }
+    with pytest.raises(probatio.Invalid):
+        schema({"revalidate_interval": 4})
+    with pytest.raises(probatio.Invalid):
+        schema({"revalidate_interval": 43201})
 
 
 def test_default_form_asks_for_client_id_and_secret() -> None:
@@ -74,6 +135,12 @@ class _Flow(IdentityProviderConfigFlow):
     RECONFIGURE_PLACEHOLDERS = (CONF_CLIENT_ID,)
     TRANSLATED_ERRORS = frozenset({"invalid_scopes"})
     identity_provider = staticmethod(_identity_provider)
+
+
+class _OptionsFlow(_Flow):
+    """Flow with options."""
+
+    OPTIONS_SCHEMA = OPTIONS_SCHEMA
 
 
 class _ResolvingFlow(_Flow):
@@ -102,24 +169,15 @@ def flow_class() -> type[IdentityProviderConfigFlow]:
 
 @pytest.fixture(autouse=True)
 def mock_flow(
-    hass: HomeAssistant, flow_class: type[IdentityProviderConfigFlow]
+    hass: HomeAssistant,
+    flow_class: type[IdentityProviderConfigFlow],
+    sign_in_external_url: None,
 ) -> Generator[None]:
     """Register the mock integration and its flow."""
-    hass.config.external_url = "https://example.com"
     mock_integration(hass, MockModule(DOMAIN, partial_manifest={"config_flow": True}))
     mock_platform(hass, f"{DOMAIN}.config_flow")
     with mock_config_flow(DOMAIN, flow_class):
         yield
-
-
-@pytest.fixture
-def mock_validate() -> Generator[AsyncMock]:
-    """Mock identity provider validation."""
-    with patch(
-        "homeassistant.components.auth.identity_provider_flow.async_validate_identity_provider",
-        new_callable=AsyncMock,
-    ) as mock:
-        yield mock
 
 
 @pytest.fixture
@@ -144,7 +202,7 @@ async def _start_user_flow(hass: HomeAssistant) -> ConfigFlowResult:
 
 @pytest.mark.usefixtures("oidc_auth")
 async def test_user_flow_creates_entry(
-    hass: HomeAssistant, mock_validate: AsyncMock
+    hass: HomeAssistant, mock_validate_identity_provider: AsyncMock
 ) -> None:
     """Test the user step validates the spec and stores the input."""
     result = await _start_user_flow(hass)
@@ -163,10 +221,12 @@ async def test_user_flow_creates_entry(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Test IdP"
     assert result["data"] == USER_INPUT
-    mock_validate.assert_awaited_once_with(hass, _identity_provider(USER_INPUT, {}))
+    mock_validate_identity_provider.assert_awaited_once_with(
+        hass, _identity_provider(USER_INPUT, {})
+    )
 
 
-@pytest.mark.usefixtures("oidc_auth", "mock_validate")
+@pytest.mark.usefixtures("oidc_auth", "mock_validate_identity_provider")
 async def test_user_flow_empty_secret_is_public_client(hass: HomeAssistant) -> None:
     """Test an empty client secret is not stored."""
     result = await _start_user_flow(hass)
@@ -201,14 +261,14 @@ async def test_user_flow_empty_secret_is_public_client(hass: HomeAssistant) -> N
 @pytest.mark.usefixtures("oidc_auth")
 async def test_user_flow_validation_errors_recover(
     hass: HomeAssistant,
-    mock_validate: AsyncMock,
+    mock_validate_identity_provider: AsyncMock,
     side_effect: Exception,
     error: str,
 ) -> None:
     """Test validation failures map to form errors and the flow recovers."""
     result = await _start_user_flow(hass)
 
-    mock_validate.side_effect = [side_effect, None]
+    mock_validate_identity_provider.side_effect = [side_effect, None]
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], USER_INPUT
     )
@@ -251,7 +311,7 @@ async def test_user_flow_no_url_available(hass: HomeAssistant) -> None:
 @pytest.mark.parametrize("flow_class", [_ResolvingFlow])
 @pytest.mark.usefixtures("oidc_auth")
 async def test_user_flow_resolved_setup(
-    hass: HomeAssistant, mock_validate: AsyncMock
+    hass: HomeAssistant, mock_validate_identity_provider: AsyncMock
 ) -> None:
     """Test a resolved setup provides title, unique ID and data."""
     result = await _start_user_flow(hass)
@@ -264,7 +324,9 @@ async def test_user_flow_resolved_setup(
     assert result["title"] == "Resolved"
     assert result["data"] == data
     assert result["result"].unique_id == ISSUER
-    mock_validate.assert_awaited_once_with(hass, _identity_provider(data, {}))
+    mock_validate_identity_provider.assert_awaited_once_with(
+        hass, _identity_provider(data, {})
+    )
 
     result = await _start_user_flow(hass)
     result = await hass.config_entries.flow.async_configure(
@@ -304,7 +366,7 @@ async def test_user_flow_resolved_setup(
     ],
 )
 @pytest.mark.parametrize("flow_class", [_ResolvingFlow])
-@pytest.mark.usefixtures("oidc_auth", "mock_validate")
+@pytest.mark.usefixtures("oidc_auth", "mock_validate_identity_provider")
 async def test_user_flow_resolve_errors_recover(
     hass: HomeAssistant,
     side_effect: Exception,
@@ -336,7 +398,9 @@ async def test_user_flow_resolve_errors_recover(
 
 @pytest.mark.usefixtures("oidc_auth")
 async def test_reconfigure(
-    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_validate_identity_provider: AsyncMock,
 ) -> None:
     """Test reconfiguring asks for the secret again and validates the result."""
     result = await mock_config_entry.start_reconfigure_flow(hass)
@@ -358,12 +422,12 @@ async def test_reconfigure(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert mock_config_entry.data == UPDATED_INPUT
-    mock_validate.assert_awaited_once_with(
+    mock_validate_identity_provider.assert_awaited_once_with(
         hass, _identity_provider(UPDATED_INPUT, mock_config_entry.options)
     )
 
 
-@pytest.mark.usefixtures("oidc_auth", "mock_validate")
+@pytest.mark.usefixtures("oidc_auth", "mock_validate_identity_provider")
 async def test_reconfigure_empty_secret_drops_stored_secret(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
@@ -380,12 +444,17 @@ async def test_reconfigure_empty_secret_drops_stored_secret(
 
 @pytest.mark.usefixtures("oidc_auth")
 async def test_reconfigure_error_recovers(
-    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_validate: AsyncMock
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_validate_identity_provider: AsyncMock,
 ) -> None:
     """Test a reconfigure validation error keeps the input and recovers."""
     result = await mock_config_entry.start_reconfigure_flow(hass)
 
-    mock_validate.side_effect = [IdentityProviderError("invalid_client_id"), None]
+    mock_validate_identity_provider.side_effect = [
+        IdentityProviderError("invalid_client_id"),
+        None,
+    ]
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], UPDATED_INPUT
     )
@@ -403,3 +472,84 @@ async def test_reconfigure_error_recovers(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
+
+
+async def test_options_flow_requires_schema(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test a flow without an options schema has no options flow."""
+    assert not _Flow.async_supports_options_flow(mock_config_entry)
+    assert _OptionsFlow.async_supports_options_flow(mock_config_entry)
+
+    with pytest.raises(data_entry_flow.UnknownHandler):
+        await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+
+@pytest.mark.parametrize("flow_class", [_OptionsFlow])
+async def test_options_flow(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_validate_identity_provider: AsyncMock,
+) -> None:
+    """Test the options flow validates the spec built from the new options."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    assert (
+        get_schema_suggested_value(result["data_schema"].schema, CONF_SCOPES)
+        == "openid"
+    )
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert mock_config_entry.options == OPTIONS_INPUT
+    mock_validate_identity_provider.assert_awaited_once_with(
+        hass, _identity_provider(mock_config_entry.data, OPTIONS_INPUT)
+    )
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "error"),
+    [
+        pytest.param(
+            IdentityProviderError("invalid_scopes"), "invalid_scopes", id="translated"
+        ),
+        pytest.param(
+            IdentityProviderError("invalid_claim_rule"), "invalid_config", id="other"
+        ),
+        pytest.param(RuntimeError("boom"), "unknown", id="unknown"),
+    ],
+)
+@pytest.mark.parametrize("flow_class", [_OptionsFlow])
+async def test_options_flow_errors_recover(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_validate_identity_provider: AsyncMock,
+    side_effect: Exception,
+    error: str,
+) -> None:
+    """Test options validation failures keep the input and recover."""
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+
+    mock_validate_identity_provider.side_effect = [side_effect, None]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": error}
+    assert (
+        get_schema_suggested_value(result["data_schema"].schema, CONF_SCOPES)
+        == "openid profile"
+    )
+    assert mock_config_entry.options == {CONF_SCOPES: "openid"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], OPTIONS_INPUT
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY

@@ -10,6 +10,7 @@ from homeassistant.auth.providers.oidc import (
     IdentityProvider,
     IdentityProviderError,
     OidcAuthProvider,
+    OpenIDConnect,
     async_get_provider,
 )
 from homeassistant.config_entries import (
@@ -151,16 +152,22 @@ class _IdentityProviderBridge:
         platform: IdentityProviderPlatform,
     ) -> None:
         """Process an identity provider platform."""
-        # Only reviewed code may decide who signs in.
-        if not async_get_loaded_integration(hass, domain).is_built_in:
-            _LOGGER.warning(
-                "Ignoring the sign-in configuration of the custom integration %s",
-                domain,
-            )
-            return
         self._platforms[domain] = platform
+        self._warn_custom_integration_once(domain)
         for entry in hass.config_entries.async_entries(domain, include_ignore=False):
             await self._async_reconcile(entry.entry_id)
+
+    @callback
+    def _warn_custom_integration_once(self, domain: str) -> None:
+        """Warn once when a custom integration contributes sign-in configuration."""
+        integration = async_get_loaded_integration(self.hass, domain)
+        if integration.is_built_in:
+            return
+        _LOGGER.warning(
+            "The custom integration %s provides sign-in configuration that has not "
+            "been reviewed by Home Assistant",
+            domain,
+        )
 
     @callback
     def _entry_changed(
@@ -228,6 +235,20 @@ class _IdentityProviderBridge:
             except Exception:
                 _LOGGER.exception(
                     "Error getting identity provider from %s", entry.domain
+                )
+                self._async_mark_invalid(provider, entry)
+                return
+
+            # A protocol of its own runs integration code while signing in.
+            if (
+                type(getattr(spec, "protocol", None)) is not OpenIDConnect
+                and not async_get_loaded_integration(
+                    self.hass, entry.domain
+                ).is_built_in
+            ):
+                _LOGGER.warning(
+                    "The custom integration %s may only use the OpenIDConnect protocol",
+                    entry.domain,
                 )
                 self._async_mark_invalid(provider, entry)
                 return

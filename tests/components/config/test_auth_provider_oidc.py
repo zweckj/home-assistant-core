@@ -1,6 +1,7 @@
 """Test the OpenID Connect auth provider configuration API."""
 
 from collections.abc import Generator
+from datetime import timedelta
 from unittest.mock import patch
 
 from aiohttp import WSMsgType
@@ -19,7 +20,11 @@ from homeassistant.auth.providers import insecure_example
 from homeassistant.auth.providers.homeassistant import HassAuthProvider
 from homeassistant.auth.providers.oidc import OidcAuthProvider
 from homeassistant.auth.providers.oidc.const import PROVIDER_TYPE
-from homeassistant.auth.providers.oidc.spec import IdentityProvider, OpenIDConnect
+from homeassistant.auth.providers.oidc.spec import (
+    AccountPolicy,
+    IdentityProvider,
+    OpenIDConnect,
+)
 from homeassistant.components.config import auth_provider_oidc
 from homeassistant.core import HomeAssistant
 
@@ -80,9 +85,17 @@ async def _register_identity_provider(
     title: str,
     domain: str = "openid_connect",
     issuer: str,
+    accounts: AccountPolicy = AccountPolicy.LINK,
 ) -> None:
     """Register an identity provider."""
-    spec = IdentityProvider(client_id=CLIENT_ID, protocol=OpenIDConnect(issuer=issuer))
+    spec = IdentityProvider(
+        client_id=CLIENT_ID,
+        protocol=OpenIDConnect(issuer=issuer),
+        accounts=accounts,
+        revalidate_interval=(
+            timedelta(hours=1) if accounts is AccountPolicy.PROVISION else None
+        ),
+    )
     await oidc_provider.async_register_identity_provider(
         idp_id,
         domain=domain,
@@ -145,10 +158,11 @@ async def test_list_returns_active_providers_and_user_credentials_for_non_admin(
     )
     await _register_identity_provider(
         oidc_provider,
-        "beta",
-        title="Beta Fallback",
-        domain="beta_brand",
-        issuer="https://beta.example.com",
+        "provisioning",
+        title="Provisioning Fallback",
+        domain="github",
+        issuer="https://provisioning.example.com",
+        accounts=AccountPolicy.PROVISION,
     )
     link_credentials = await _link(
         hass,
@@ -156,13 +170,13 @@ async def test_list_returns_active_providers_and_user_credentials_for_non_admin(
         hass_read_only_user,
         account_name="alice@example.com",
     )
-    beta_credentials = await _link(
+    provisioning_credentials = await _link(
         hass,
         oidc_provider,
         hass_read_only_user,
-        idp_id="beta",
-        issuer="https://beta.example.com",
-        account_name="alice-beta",
+        idp_id="provisioning",
+        issuer="https://provisioning.example.com",
+        account_name="alice-github",
     )
     await _give_password(hass, hass_read_only_user)
 
@@ -178,16 +192,19 @@ async def test_list_returns_active_providers_and_user_credentials_for_non_admin(
                 "id": "alpha",
                 "name": "Alpha Fallback",
                 "domain": "alpha_brand",
+                "accounts": "link",
             },
             {
-                "id": "beta",
-                "name": "Beta Fallback",
-                "domain": "beta_brand",
+                "id": "provisioning",
+                "name": "Provisioning Fallback",
+                "domain": "github",
+                "accounts": "provision",
             },
             {
                 "id": IDP_ID,
                 "name": "Zulu Entry",
                 "domain": "openid_connect",
+                "accounts": "link",
             },
         ],
         "credentials": [
@@ -198,15 +215,17 @@ async def test_list_returns_active_providers_and_user_credentials_for_non_admin(
                 "domain": "openid_connect",
                 "account_name": "alice@example.com",
                 "available": True,
+                "can_unlink": True,
                 "has_other_login": True,
             },
             {
-                "credential_id": beta_credentials.id,
-                "identity_provider_id": "beta",
-                "name": "Beta Fallback",
-                "domain": "beta_brand",
-                "account_name": "alice-beta",
+                "credential_id": provisioning_credentials.id,
+                "identity_provider_id": "provisioning",
+                "name": "Provisioning Fallback",
+                "domain": "github",
+                "account_name": "alice-github",
                 "available": True,
+                "can_unlink": False,
                 "has_other_login": True,
             },
         ],
@@ -259,6 +278,7 @@ async def test_list_includes_dormant_credentials_and_skips_missing_child(
                 "domain": "openid_connect",
                 "account_name": "alice@example.com",
                 "available": False,
+                "can_unlink": True,
                 "has_other_login": False,
             }
         ],
@@ -472,6 +492,45 @@ async def test_unlink_counts_any_other_configured_login(
 
     assert result["success"]
     assert credentials not in user.credentials
+
+
+@pytest.mark.usefixtures("stepped_up")
+async def test_unlink_refuses_provisioning_provider(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    oidc_provider: OidcAuthProvider,
+    hass_admin_user: MockUser,
+) -> None:
+    """Test provisioning credentials cannot be unlinked."""
+    await oidc_provider.async_register_identity_provider(
+        "provisioning",
+        domain="openid_connect",
+        title="Provisioning ID",
+        spec=IdentityProvider(
+            client_id=CLIENT_ID,
+            protocol=OpenIDConnect(issuer="https://provisioning.example.com"),
+            accounts=AccountPolicy.PROVISION,
+            revalidate_interval=timedelta(hours=1),
+        ),
+    )
+    child = oidc_provider.async_get_child_provider("provisioning")
+    assert child is not None
+    credentials = child.async_create_credentials(
+        {"issuer": "https://provisioning.example.com", "subject": SUBJECT}
+    )
+    await hass.auth.async_link_user(hass_admin_user, credentials)
+    await _give_password(hass, hass_admin_user)
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id(
+        {"type": "config/auth_provider/oidc/unlink", "credential_id": credentials.id}
+    )
+
+    result = await client.receive_json()
+
+    assert not result["success"]
+    assert result["error"]["code"] == "provisioning_provider"
+    assert credentials in hass_admin_user.credentials
 
 
 @pytest.mark.usefixtures("stepped_up")
