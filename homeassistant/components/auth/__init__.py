@@ -883,6 +883,7 @@ def websocket_step_up_status(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Return until when the session may make sensitive changes, and how to step up."""
+    context = AuthFlowContext(origin=connection.origin)
     connection.send_result(
         msg["id"],
         {
@@ -894,6 +895,7 @@ def websocket_step_up_status(
                 for provider in hass.auth.async_get_session_step_up_providers(
                     connection.refresh_token_id
                 )
+                if provider.async_can_step_up(connection.user, context)
             ],
         },
     )

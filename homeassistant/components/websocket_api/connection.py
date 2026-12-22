@@ -82,8 +82,8 @@ class ActiveConnection:
         user: User,
         refresh_token: RefreshToken | None,
         remote: str | None,
-        origin: str | None = None,
         cancel_ws: Callable[[], None] | None = None,
+        origin: str | None = None,
     ) -> None:
         """Initialize an active connection."""
         self._cancel_ws = cancel_ws
