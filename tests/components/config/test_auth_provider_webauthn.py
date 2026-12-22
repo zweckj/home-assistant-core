@@ -915,14 +915,19 @@ async def test_passkey_signs_in_and_steps_up(
         {"id": 3, "type": "config/auth_provider/webauthn/register"}
     )
     assert (await websocket.receive_json())["error"]["code"] == "step_up_required"
+    await websocket.send_json({"id": 4, "type": "auth/step_up/status"})
+    assert (await websocket.receive_json())["result"] == {
+        "expires_at": None,
+        "handlers": [["webauthn", None]],
+    }
     await websocket.send_json(
-        {"id": 4, "type": "auth/step_up/start", "handler": ["webauthn", None]}
+        {"id": 5, "type": "auth/step_up/start", "handler": ["webauthn", None]}
     )
     options = (await websocket.receive_json())["result"]
     assert options == snapshot(name="step_up_options", exclude=props("challenge"))
     await websocket.send_json(
         {
-            "id": 5,
+            "id": 6,
             "type": "auth/step_up",
             "handler": ["webauthn", None],
             "data": {
@@ -932,7 +937,7 @@ async def test_passkey_signs_in_and_steps_up(
     )
     assert (await websocket.receive_json())["success"]
     assert credentials.data["sign_count"] == 2
-    await _start_registration(websocket, 6)
+    await _start_registration(websocket, 7)
 
 
 @pytest.mark.parametrize(
@@ -942,14 +947,14 @@ async def test_passkey_signs_in_and_steps_up(
         pytest.param({"Origin": ORIGIN}, "old.example.com", id="no-passkey-here"),
     ],
 )
-async def test_step_up_start_reports_when_a_passkey_cannot_be_used(
+async def test_step_up_with_a_passkey_that_cannot_be_used(
     hass: HomeAssistant,
     aiohttp_client: ClientSessionGenerator,
     webauthn_account: tuple[WebAuthnProvider, User],
     headers: dict[str, str],
     rp_id: str,
 ) -> None:
-    """Test a passkey step up that cannot run from here has its own error code."""
+    """Test a passkey that cannot step up from here is not offered, but still needed."""
     provider, user = webauthn_account
     assert await async_setup_component(hass, "auth", {})
     await hass.auth.async_link_user(
@@ -967,8 +972,16 @@ async def test_step_up_start_reports_when_a_passkey_cannot_be_used(
     )
     websocket = await _connect_user(hass, aiohttp_client, user, headers)
 
+    await websocket.send_json({"id": 1, "type": "auth/step_up/status"})
+    # The client picks its origin, so hiding the passkey must not turn this fresh
+    # sign in without it into a step up.
+    assert (await websocket.receive_json())["result"] == {
+        "expires_at": None,
+        "handlers": [],
+    }
+
     await websocket.send_json(
-        {"id": 1, "type": "auth/step_up/start", "handler": ["webauthn", None]}
+        {"id": 2, "type": "auth/step_up/start", "handler": ["webauthn", None]}
     )
     response = await websocket.receive_json()
 

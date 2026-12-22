@@ -139,8 +139,6 @@ def _async_served_relying_party_ids(hass: HomeAssistant) -> set[str]:
 
     rp_ids: set[str] = set()
     for base in bases:
-        if base is None:
-            continue
         try:
             rp_ids.add(_async_relying_party(hass, base).id)
         except InvalidAuthError:
@@ -243,7 +241,11 @@ class WebAuthnProvider(AuthProvider):
     @callback
     @override
     def async_can_start_login(self, context: AuthFlowContext) -> bool:
-        """Return if anybody has a passkey to sign in with."""
+        """Return if anybody has a passkey to sign in with.
+
+        Browsers send no Origin when listing the providers, so whether it can be
+        used from there is only checked when the flow starts.
+        """
         return bool(self._credential_ids)
 
     @callback
@@ -270,13 +272,25 @@ class WebAuthnProvider(AuthProvider):
                 return credentials
         return None
 
+    @callback
+    def _async_descriptors(
+        self, user: User, rp_id: str
+    ) -> list[PublicKeyCredentialDescriptor]:
+        """Return the descriptors of the user's passkeys for a relying party."""
+        return [
+            PublicKeyCredentialDescriptor(
+                id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
+            )
+            for credentials in self._async_passkeys(user)
+            if credentials.data["rp_id"] == rp_id
+        ]
+
     async def async_start_registration(
         self, user: User, origin: str | None
     ) -> dict[str, Any]:
         """Return the options the client needs to create a passkey."""
         relying_party = _async_relying_party(self.hass, origin)
-        passkeys = self._async_passkeys(user)
-        if len(passkeys) >= MAX_PASSKEYS_PER_USER:
+        if len(self._async_passkeys(user)) >= MAX_PASSKEYS_PER_USER:
             raise TooManyPasskeysError(
                 f"A user can have at most {MAX_PASSKEYS_PER_USER} passkeys."
             )
@@ -287,12 +301,7 @@ class WebAuthnProvider(AuthProvider):
             # Returned as the user handle on login, identifying the account.
             user_id=user.id.encode(),
             user_name=user.name or user.id,
-            exclude_credentials=[
-                PublicKeyCredentialDescriptor(
-                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
-                )
-                for credentials in passkeys
-            ],
+            exclude_credentials=self._async_descriptors(user, relying_party.id),
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.REQUIRED,
                 user_verification=UserVerificationRequirement.REQUIRED,
@@ -364,13 +373,7 @@ class WebAuthnProvider(AuthProvider):
         relying_party = _async_relying_party(self.hass, origin)
         allow_credentials: list[PublicKeyCredentialDescriptor] | None = None
         if user is not None:
-            allow_credentials = [
-                PublicKeyCredentialDescriptor(
-                    id=base64url_to_bytes(credentials.data[CONF_CREDENTIAL_ID])
-                )
-                for credentials in self._async_passkeys(user)
-                if credentials.data["rp_id"] == relying_party.id
-            ]
+            allow_credentials = self._async_descriptors(user, relying_party.id)
             # An empty list would let the browser offer any passkey.
             if not allow_credentials:
                 raise InvalidAuthError(
@@ -441,6 +444,16 @@ class WebAuthnProvider(AuthProvider):
         passkey.last_used_at = time()
         self.hass.auth.async_update_user_credentials_data(credentials, asdict(passkey))
         return credentials
+
+    @callback
+    @override
+    def async_can_step_up(self, user: User, context: AuthFlowContext) -> bool:
+        """Return if the user has a passkey for the host they are on."""
+        try:
+            relying_party = _async_relying_party(self.hass, context.get("origin"))
+        except InvalidAuthError:
+            return False
+        return bool(self._async_descriptors(user, relying_party.id))
 
     @override
     async def async_start_step_up(

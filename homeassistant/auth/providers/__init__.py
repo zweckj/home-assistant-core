@@ -159,10 +159,22 @@ class AuthProvider:
         """
         raise NotImplementedError
 
+    @callback
+    def async_can_step_up(self, user: User, context: AuthFlowContext) -> bool:
+        """Return if the user can step up with this provider from the context.
+
+        Only decides what the user is offered. The context comes from the client,
+        so it must not decide whether a step up is needed.
+        """
+        return True
+
     async def async_start_step_up(
         self, user: User, context: AuthFlowContext | None
     ) -> dict[str, Any]:
-        """Return the data the client needs to build a step up proof."""
+        """Return the data the client needs to build a step up proof.
+
+        Raises StepUpUnavailableError if the user can't step up from this context.
+        """
         raise NotImplementedError
 
     async def async_verify_step_up(
