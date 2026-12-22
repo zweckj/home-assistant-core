@@ -26,5 +26,6 @@ def test_login_flows_ask_for_mfa() -> None:
         provider_type
         for provider_type, login_flow in login_flows.items()
         if not issubclass(get_origin(login_flow) or login_flow, MfaLoginFlow)
-        # A passkey with user verification already is a second factor.
-    } == {"trusted_networks", "webauthn"}
+        # A passkey with user verification already is a second factor, and a
+        # second factor for an external sign-in belongs to the identity provider.
+    } == {"oidc", "trusted_networks", "webauthn"}
