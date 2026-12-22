@@ -104,17 +104,24 @@ class FakeOpenIDProvider:
         issuer: str,
         *,
         client_id: str = CLIENT_ID,
+        discovery_url: str | None = None,
+        **endpoints: str,
     ) -> None:
-        """Initialize the provider and register HTTP mocks."""
+        """Initialize the provider and register HTTP mocks.
+
+        Endpoints, such as token_endpoint, override where the discovery document
+        points, for providers whose URLs are not below their issuer.
+        """
         self.issuer = issuer
         self.client_id = client_id
         self._next_claims: dict[str, Any] = {}
+        document = discovery_document(issuer, **endpoints)
         aioclient_mock.get(
-            f"{issuer}/.well-known/openid-configuration",
-            json=discovery_document(issuer),
+            discovery_url or f"{issuer}/.well-known/openid-configuration",
+            json=document,
         )
-        aioclient_mock.get(f"{issuer}/jwks", json={"keys": [jwk()]})
-        aioclient_mock.post(f"{issuer}/token", side_effect=self._async_token)
+        aioclient_mock.get(document["jwks_uri"], json={"keys": [jwk()]})
+        aioclient_mock.post(document["token_endpoint"], side_effect=self._async_token)
 
     def set_next_token(self, *, nonce: str, **claims: Any) -> None:
         """Set the ID token claims returned by the next token request."""

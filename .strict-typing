@@ -264,6 +264,7 @@ homeassistant.components.geocaching.*
 homeassistant.components.ghost.*
 homeassistant.components.gios.*
 homeassistant.components.github.*
+homeassistant.components.github_sign_in.*
 homeassistant.components.glances.*
 homeassistant.components.go2rtc.*
 homeassistant.components.goalzero.*
@@ -275,6 +276,7 @@ homeassistant.components.google_generative_ai_conversation.*
 homeassistant.components.google_health.*
 homeassistant.components.google_photos.*
 homeassistant.components.google_sheets.*
+homeassistant.components.google_sign_in.*
 homeassistant.components.google_weather.*
 homeassistant.components.govee_ble.*
 homeassistant.components.gpsd.*
@@ -430,6 +432,8 @@ homeassistant.components.media_source.*
 homeassistant.components.melcloud_home.*
 homeassistant.components.met_eireann.*
 homeassistant.components.metoffice.*
+homeassistant.components.microsoft_account_sign_in.*
+homeassistant.components.microsoft_entra_id_sign_in.*
 homeassistant.components.midea.*
 homeassistant.components.miele.*
 homeassistant.components.mijn_farmad_apotheek.*
