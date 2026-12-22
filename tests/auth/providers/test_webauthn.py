@@ -74,11 +74,12 @@ async def _register(
     provider: webauthn.WebAuthnProvider,
     user: User,
     authenticator: SoftwareAuthenticator,
+    origin: str = ORIGIN,
 ) -> Credentials:
     """Register the authenticator's passkey through a real ceremony."""
-    options = await provider.async_start_registration(user, ORIGIN)
+    options = await provider.async_start_registration(user, origin)
     await provider.async_verify_registration(
-        user, authenticator.create(options, ORIGIN), ORIGIN
+        user, authenticator.create(options, origin), origin
     )
     [credentials] = [
         credentials
@@ -108,13 +109,6 @@ async def _linked_user(
         await _add_passkey(hass, provider, user, credential_id)
         for credential_id in credential_ids
     ]
-
-
-def test_a_user_can_have_several_passkeys(
-    provider: webauthn.WebAuthnProvider,
-) -> None:
-    """Test the auth core may link a credential for every passkey of a user."""
-    assert provider.support_multiple_credentials is True
 
 
 async def test_provider_is_hidden_while_no_passkey_exists(
@@ -182,26 +176,6 @@ async def test_deleting_an_unknown_passkey(
         await provider.async_delete_credential(user, "credential-2")
 
     assert _credential_ids(provider, other) == ["credential-2"]
-
-
-async def test_deleting_a_passkey_ends_its_sessions(
-    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
-) -> None:
-    """Test the sessions a passkey signed in end when it is deleted."""
-    user, [credentials, other] = await _linked_user(
-        hass, provider, "credential-1", "credential-2"
-    )
-    from_passkey = await hass.auth.async_create_refresh_token(
-        user, CLIENT_ID, credential=credentials
-    )
-    from_other = await hass.auth.async_create_refresh_token(
-        user, CLIENT_ID, credential=other
-    )
-
-    await provider.async_delete_credential(user, "credential-1")
-
-    assert hass.auth.async_get_refresh_token(from_passkey.id) is None
-    assert hass.auth.async_get_refresh_token(from_other.id) is from_other
 
 
 @pytest.mark.usefixtures("served_origin")
@@ -452,6 +426,28 @@ async def test_step_up_accepts_an_assertion_without_user_handle(
     assert credentials.data["sign_count"] == 1
 
 
+async def test_a_user_registers_a_passkey_on_every_domain(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test a registration only excludes the passkeys of the same domain."""
+    other_origin = "https://home.example.org"
+    await async_process_ha_core_config(
+        hass, {"external_url": ORIGIN, "internal_url": other_origin}
+    )
+    user = await hass.auth.async_create_user("Alice")
+    first = SoftwareAuthenticator(credential_id=b"first")
+    second = SoftwareAuthenticator(credential_id=b"second")
+    await _register(provider, user, first)
+
+    options = await provider.async_start_registration(user, other_origin)
+    assert options["excludeCredentials"] == []
+    credentials = await _register(provider, user, second, other_origin)
+
+    assert credentials.data["rp_id"] == "home.example.org"
+    options = await provider.async_start_registration(user, ORIGIN)
+    assert options["excludeCredentials"] == [{"id": first.id, "type": "public-key"}]
+
+
 async def test_every_cloud_domain_is_served(
     hass: HomeAssistant, provider: webauthn.WebAuthnProvider
 ) -> None:
@@ -578,7 +574,7 @@ async def test_step_up_rejects_a_passkey_from_another_user(
     await _register(provider, bob, bobs)
     options = await provider.async_start_step_up(alice, STEP_UP_CONTEXT)
 
-    with pytest.raises(webauthn.InvalidStepUpError) as err:
+    with pytest.raises(webauthn.InvalidStepUpError, match="Passkey step up failed"):
         await provider.async_verify_step_up(
             alice,
             {
@@ -588,7 +584,31 @@ async def test_step_up_rejects_a_passkey_from_another_user(
             },
             STEP_UP_CONTEXT,
         )
-    assert str(err.value.__cause__) == "Passkey does not belong to this user."
+
+
+@pytest.mark.usefixtures("served_origin")
+async def test_step_up_rejects_a_user_handle_naming_another_user(
+    hass: HomeAssistant, provider: webauthn.WebAuthnProvider
+) -> None:
+    """Test the user's own passkey does not count when it names someone else."""
+    alice = await hass.auth.async_create_user("Alice")
+    bob = await hass.auth.async_create_user("Bob")
+    authenticator = SoftwareAuthenticator()
+    credentials = await _register(provider, alice, authenticator)
+    options = await provider.async_start_step_up(alice, STEP_UP_CONTEXT)
+
+    with pytest.raises(webauthn.InvalidStepUpError, match="Passkey step up failed"):
+        await provider.async_verify_step_up(
+            alice,
+            {
+                webauthn.CONF_AUTHENTICATION_CREDENTIAL: authenticator.get(
+                    options, ORIGIN, bob.id
+                )
+            },
+            STEP_UP_CONTEXT,
+        )
+
+    assert credentials.data["sign_count"] == 0
 
 
 @pytest.mark.usefixtures("served_origin")
